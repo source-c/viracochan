@@ -154,6 +154,20 @@ Add ML-DSA-65 signatures to every stored config version and journal entry, keepi
 - `-allow-unsigned`: Also counter-sign configs that carry no signature
 - `-dry-run`: Report changes without writing them
 
+---
+
+### 10. `demo-post-quantum` - Post-Quantum Migration
+**Features demonstrated:**
+- Hybrid signing (Schnorr + ML-DSA-65)
+- Counter-signing an existing Schnorr-only chain
+- Enforcing a hybrid signature policy on readers
+- Rejection of a version forged with a compromised Schnorr key
+
+**Run:** `go run ./cmd/demo-post-quantum`
+
+**Flags:**
+- `-dir`: Data directory (default: ./post-quantum-demo)
+
 ## Running All Demos
 
 To run all demos in sequence:
@@ -163,7 +177,8 @@ To run all demos in sequence:
 for demo in demo-distributed demo-disaster-recovery demo-migration \
            demo-audit-trail demo-concurrent demo-encryption; do
     echo "Running $demo..."
-    go run ./cmd/$demo -duration 5s 2>&1 | tee $demo.log
+    args=""; [ "$demo" = "demo-concurrent" ] && args="-duration 5s"
+    go run ./cmd/$demo $args 2>&1 | tee $demo.log
     echo "---"
     sleep 2
 done

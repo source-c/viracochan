@@ -23,7 +23,8 @@ BIN_DIR := ./bin
 
 # Demo applications
 DEMOS := demo-distributed demo-disaster-recovery demo-migration \
-         demo-audit-trail demo-concurrent demo-encryption demo-simple
+         demo-audit-trail demo-concurrent demo-encryption demo-simple \
+         demo-post-quantum
 
 # Default target
 .PHONY: all

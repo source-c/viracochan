@@ -1,3 +1,5 @@
+//go:build ignore
+
 // Snippet 2 — Forest binary Merkle root with cross-chain inclusion proofs.
 //
 // Carries: Theorem 4 (cross-chain binding).

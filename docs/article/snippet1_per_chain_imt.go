@@ -1,3 +1,5 @@
+//go:build ignore
+
 // Snippet 1 — Per-chain Incremental Merkle Tree with canonical leaves.
 //
 // Carries: Theorem 3 (per-chain inclusion soundness).

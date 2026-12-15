@@ -3,6 +3,7 @@ package viracochan_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 
@@ -249,4 +250,191 @@ func ExampleFileStorage() {
 
 	// Config is now persisted in /tmp/configs/configs/persistent-config/v1.json
 	// Journal is in /tmp/configs/journal.jsonl
+}
+
+// Placeholder key material for the post-quantum examples. Real keys must come
+// from a secure random source and be kept secret, for example:
+//
+//	openssl rand -hex 32
+const (
+	exampleSchnorrKey = "1111111111111111111111111111111111111111111111111111111111111111"
+	exampleMLDSASeed  = "2222222222222222222222222222222222222222222222222222222222222222"
+)
+
+// A hybrid signer puts a Schnorr and an ML-DSA-65 signature on every version.
+// A reader that trusts the hybrid public key requires both.
+func ExampleNewHybridSigner() {
+	ctx := context.Background()
+	storage := viracochan.NewMemoryStorage()
+
+	signer, err := viracochan.NewHybridSignerFromKeys(exampleSchnorrKey, exampleMLDSASeed)
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Printf("Post-quantum: %v\n", signer.PostQuantum())
+
+	// Sign everything written, and refuse anything not signed by this signer
+	manager, err := viracochan.NewManager(
+		storage,
+		viracochan.WithSigner(signer),
+		viracochan.WithSignatureVerification(),
+	)
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	cfg, err := manager.Create(ctx, "api-config", map[string]interface{}{
+		"endpoint": "https://api.example.com",
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	for _, sig := range cfg.Meta.Signatures {
+		fmt.Printf("Signature: %s\n", sig.Alg)
+	}
+
+	// Elsewhere, only the public key is needed to enforce the same policy
+	reader, err := viracochan.NewManager(
+		storage,
+		viracochan.WithSignatureVerification(signer.PublicKey()),
+	)
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	latest, err := reader.GetLatest(ctx, "api-config")
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Printf("Reader accepted version %d\n", latest.Meta.Version)
+
+	// Output:
+	// Post-quantum: true
+	// Signature: vc-schnorr-secp256k1-v3
+	// Signature: vc-mldsa65-v3
+	// Reader accepted version 1
+}
+
+// Trusting a hybrid key protects against a broken Schnorr key: a config that
+// carries only a Schnorr signature is rejected, even though that signature is
+// valid for the Schnorr half of the key.
+func ExampleVerifyConfigSignature_hybrid() {
+	ctx := context.Background()
+
+	hybrid, err := viracochan.NewHybridSignerFromKeys(exampleSchnorrKey, exampleMLDSASeed)
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	// Whoever holds (or has broken) the Schnorr key can produce this
+	schnorrOnly, err := viracochan.NewSignerFromKey(exampleSchnorrKey)
+	if err != nil {
+		log.Fatal(err)
+	}
+	manager, err := viracochan.NewManager(
+		viracochan.NewMemoryStorage(),
+		viracochan.WithSigner(schnorrOnly),
+	)
+	if err != nil {
+		log.Fatal(err)
+	}
+	cfg, err := manager.Create(ctx, "api-config", map[string]interface{}{"admin": true})
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	err = viracochan.VerifyConfigSignature(cfg, schnorrOnly.PublicKey())
+	fmt.Printf("Accepted by the Schnorr key alone: %v\n", err == nil)
+
+	err = viracochan.VerifyConfigSignature(cfg, hybrid.PublicKey())
+	fmt.Printf("Accepted by the hybrid key: %v\n", err == nil)
+	fmt.Printf("Rejected because a signature is missing: %v\n", errors.Is(err, viracochan.ErrSignatureRequired))
+
+	// Output:
+	// Accepted by the Schnorr key alone: true
+	// Accepted by the hybrid key: false
+	// Rejected because a signature is missing: true
+}
+
+// CounterSign brings a chain that was signed with Schnorr only under a hybrid
+// policy, by adding ML-DSA-65 signatures to every stored version. Do this
+// while the Schnorr signatures can still be trusted.
+func ExampleManager_CounterSign() {
+	ctx := context.Background()
+	storage := viracochan.NewMemoryStorage()
+
+	// An existing chain, signed with the Schnorr key only
+	schnorrOnly, err := viracochan.NewSignerFromKey(exampleSchnorrKey)
+	if err != nil {
+		log.Fatal(err)
+	}
+	legacy, err := viracochan.NewManager(storage, viracochan.WithSigner(schnorrOnly))
+	if err != nil {
+		log.Fatal(err)
+	}
+	if _, err := legacy.Create(ctx, "app-config", map[string]interface{}{"replicas": 1}); err != nil {
+		log.Fatal(err)
+	}
+	for replicas := 2; replicas <= 3; replicas++ {
+		if _, err := legacy.Update(ctx, "app-config", map[string]interface{}{"replicas": replicas}); err != nil {
+			log.Fatal(err)
+		}
+	}
+
+	// The hybrid signer reuses the Schnorr key and adds a new ML-DSA key
+	hybrid, err := viracochan.NewHybridSignerFromKeys(exampleSchnorrKey, exampleMLDSASeed)
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	// acceptedByHybridPolicy reports whether a reader trusting only the
+	// hybrid key accepts the whole chain.
+	acceptedByHybridPolicy := func() bool {
+		reader, err := viracochan.NewManager(
+			storage,
+			viracochan.WithSignatureVerification(hybrid.PublicKey()),
+		)
+		if err != nil {
+			log.Fatal(err)
+		}
+		return reader.ValidateChain(ctx, "app-config") == nil
+	}
+	fmt.Printf("Before: accepted by hybrid policy: %v\n", acceptedByHybridPolicy())
+
+	manager, err := viracochan.NewManager(storage, viracochan.WithSigner(hybrid))
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	// Preview first, then apply
+	preview, err := manager.CounterSign(ctx, viracochan.CounterSignOptions{DryRun: true})
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Printf("Dry run: %d versions would be counter-signed\n", preview.ConfigFilesCounterSigned)
+
+	report, err := manager.CounterSign(ctx, viracochan.CounterSignOptions{})
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Printf("Counter-signed %d versions and %d journal entries\n",
+		report.ConfigFilesCounterSigned, report.JournalEntriesCounterSigned)
+
+	fmt.Printf("After: accepted by hybrid policy: %v\n", acceptedByHybridPolicy())
+
+	// The original Schnorr signatures are kept
+	history, err := manager.GetHistory(ctx, "app-config")
+	if err != nil {
+		log.Fatal(err)
+	}
+	err = viracochan.VerifyChainSignatures(history, schnorrOnly.PublicKey())
+	fmt.Printf("Original Schnorr signatures still valid: %v\n", err == nil)
+
+	// Output:
+	// Before: accepted by hybrid policy: false
+	// Dry run: 3 versions would be counter-signed
+	// Counter-signed 3 versions and 3 journal entries
+	// After: accepted by hybrid policy: true
+	// Original Schnorr signatures still valid: true
 }

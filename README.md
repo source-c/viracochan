@@ -5,7 +5,7 @@ A Go library for versioned configuration management with cryptographic integrity
 ## Features
 
 - **Versioned Configurations**: Every change creates a new immutable version
-- **Cryptographic Integrity**: SHA-256 checksums ensure data integrity
+- **Cryptographic Integrity**: SHA-256 checksums (SHA-384/SHA-512 optional) ensure data integrity
 - **Chain Validation**: Each version links to its predecessor via checksums
 - **Journaling**: All changes are recorded in an append-only journal
 - **State Reconstruction**: Rebuild state from scattered data sources
@@ -18,6 +18,8 @@ A Go library for versioned configuration management with cryptographic integrity
 ```bash
 go get github.com/source-c/viracochan
 ```
+
+Requires Go 1.27 or newer.
 
 ## Quick Start
 
@@ -42,7 +44,7 @@ func main() {
         log.Fatal(err)
     }
 
-    // Create configuration
+    // Create configuration (fails with ErrAlreadyExists if the ID exists)
     config := map[string]interface{}{
         "database": map[string]interface{}{
             "host": "localhost",
@@ -147,14 +149,20 @@ type Storage interface {
 }
 ```
 
+A storage may also implement the optional `Appender` interface
+(`Append(ctx, path, data) error`). The journal then writes only the new entry
+instead of rewriting the whole file on every change.
+
 ## Cryptographic Signing
 
-Enable native secp256k1 Schnorr signatures for authentication.
+Enable native secp256k1 Schnorr signatures for authentication. Post-quantum
+and hybrid signing is described [below](#post-quantum-signatures).
 
-Signed configs carry two metadata fields: `sig` (the hex-encoded Schnorr
+Schnorr-signed configs carry two metadata fields: `sig` (the hex-encoded Schnorr
 signature) and `sig_alg` (currently `"vc-schnorr-secp256k1-v2"`, exposed as
-the `SignatureAlgorithmV2` constant). Both fields are excluded from the
-checksum calculation so signing never alters the integrity chain.
+the `SignatureAlgorithmV2` constant). Both fields, and the `sigs` list used by
+the post-quantum signers, are excluded from the checksum calculation so
+signing never alters the integrity chain.
 
 ```go
 // Create signer (generates a new keypair)
@@ -195,7 +203,7 @@ manager, err = viracochan.NewManager(
 ```
 
 Unsigned configs then fail with `ErrSignatureRequired` on `Get`, `GetLatest`,
-`GetHistory`, `Reconstruct`, `ValidateChain`, `Import`, `Update` and
+`GetHistory`, `Reconstruct`, `ValidateChain`, `Import`, `Export`, `Update` and
 `Rollback`. `VerifyChainSignatures` likewise fails on any unsigned config.
 
 If a config's `SigAlg` contains an unrecognised value, verification returns
@@ -270,6 +278,27 @@ go run ./cmd/countersign -dir /var/lib/myapp/configs
 
 Legacy v0.1.x signatures must be migrated first (below), with a Schnorr-only
 signer.
+
+For a complete walkthrough run `go run ./cmd/demo-post-quantum`; runnable
+examples are in `example_test.go`.
+
+#### Key handling
+
+The library never stores private keys: you pass them in when creating a
+signer and keeping them safe is up to you. Both keys are 32 random bytes in
+hex (`openssl rand -hex 32`), the Schnorr private key and the ML-DSA seed.
+Signers created without key material (`NewSigner`, `NewMLDSASigner`,
+`NewHybridSigner`) generate keys that cannot be read back, so use the
+`...FromKey`, `...FromSeed` and `...FromKeys` constructors for keys that must
+outlive the process. Readers need only the public key from
+`signer.PublicKey()`, which is not secret.
+
+To rotate a key, create a signer with the new key material, run `CounterSign`
+with the old public key in `ExistingKeys`, and then sign new versions with the
+new signer. `WithSignatureVerification` accepts several public keys, so
+readers can trust the old and the new key during the switch and drop the old
+one afterwards. A lost key cannot sign new versions, but what it already
+signed stays verifiable.
 
 ### Checksum algorithm
 
@@ -429,12 +458,15 @@ The library uses canonical JSON for deterministic checksums:
 - Timestamps use RFC3339 with microsecond precision
 - Consistent handling of empty/nil values
 - No unnecessary whitespace
+- Integers are preserved exactly; other numbers are normalized as float64
 
 ### Checksum Calculation
 
 ```
-checksum = SHA256(canonical_json_without_cs + timestamp_string)
+checksum = HASH(canonical_json_without_cs_and_signatures + timestamp_string)
 ```
+
+`HASH` is SHA-256 unless `cs_alg` selects SHA-384 or SHA-512.
 
 ### Version Chain
 
@@ -459,5 +491,6 @@ go test -race ./...
 ## Docs compilation
 
 ```bash
+cd docs/article
 pandoc merkle-forest-privacy.md -s -o merkle-forest-privacy.html --mathjax
 ```

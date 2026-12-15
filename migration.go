@@ -155,7 +155,7 @@ func (m *Manager) MigrateLegacySignatures(ctx context.Context, opts SignatureMig
 	}
 
 	if !opts.DryRun {
-		m.cache = make(map[string]*Config)
+		m.cacheReset()
 	}
 
 	return report, nil

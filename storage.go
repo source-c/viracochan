@@ -206,11 +206,30 @@ func (ms *MemoryStorage) List(ctx context.Context, prefix string) ([]string, err
 
 	var paths []string
 	for path := range ms.data {
-		if strings.HasPrefix(path, prefix) {
+		if underPrefix(path, prefix) {
 			paths = append(paths, path)
 		}
 	}
 	return paths, nil
+}
+
+// underPrefix reports whether path is prefix itself or lies beneath it as a
+// directory, matching FileStorage semantics: "configs/app" covers
+// "configs/app/v1.json" but not "configs/app2/v1.json".
+func underPrefix(path, prefix string) bool {
+	isSep := func(r rune) bool { return r == '/' || r == os.PathSeparator }
+
+	prefix = strings.TrimRightFunc(prefix, isSep)
+	if prefix == "" {
+		return true
+	}
+	if !strings.HasPrefix(path, prefix) {
+		return false
+	}
+	if len(path) == len(prefix) {
+		return true
+	}
+	return isSep(rune(path[len(prefix)]))
 }
 
 func (ms *MemoryStorage) Delete(ctx context.Context, path string) error {

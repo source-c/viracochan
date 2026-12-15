@@ -1,6 +1,7 @@
 package viracochan
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -20,6 +21,10 @@ const (
 // ErrUnsupportedSignatureAlgorithm is returned when a config's SigAlg field
 // contains an unrecognised algorithm identifier.
 var ErrUnsupportedSignatureAlgorithm = errors.New("unsupported signature algorithm")
+
+// ErrSignatureRequired is returned when a signature is required but the config
+// carries none.
+var ErrSignatureRequired = errors.New("signature required")
 
 // Signer provides cryptographic signing capabilities.
 type Signer struct {
@@ -84,7 +89,7 @@ func (s *Signer) Verify(cfg *Config, publicKey string) error {
 // Signer instance. Only the public key is needed for verification.
 func VerifyConfigSignature(cfg *Config, publicKey string) error {
 	if cfg.Meta.Signature == "" {
-		return errors.New("config has no signature")
+		return fmt.Errorf("%w: config has no signature", ErrSignatureRequired)
 	}
 
 	switch cfg.Meta.SigAlg {
@@ -97,12 +102,25 @@ func VerifyConfigSignature(cfg *Config, publicKey string) error {
 }
 
 func makeSigningPayloadV2(cfg *Config) []byte {
-	contentHash := sha256.Sum256(cfg.Content)
+	contentHash := sha256.Sum256(signingContent(cfg.Content))
 	return []byte(fmt.Sprintf("viracochan:sig:v2:%s:%d:%s:%s",
 		cfg.Meta.CS,
 		cfg.Meta.Version,
 		cfg.Meta.Time.UTC().Format(time.RFC3339Nano),
 		hex.EncodeToString(contentHash[:])))
+}
+
+// signingContent returns the content bytes covered by the signature. The
+// content is compacted first so that insignificant whitespace (for example the
+// indentation added by Manager.Export) does not invalidate the signature.
+// Content written by Manager is already compact, so signatures made before
+// this normalization was introduced remain valid.
+func signingContent(content json.RawMessage) []byte {
+	var buf bytes.Buffer
+	if err := json.Compact(&buf, content); err != nil {
+		return content
+	}
+	return buf.Bytes()
 }
 
 func makeSigningHashV2(cfg *Config) [32]byte {
@@ -203,13 +221,11 @@ func (sc *SignedConfig) VerifySignature(publicKey string) error {
 	return sc.signer.Verify(sc.Config, publicKey)
 }
 
-// VerifyChainSignatures verifies all signatures in a config chain.
+// VerifyChainSignatures verifies all signatures in a config chain. Every
+// config must be signed: an unsigned config fails with ErrSignatureRequired,
+// so that stripping a signature cannot bypass verification.
 func VerifyChainSignatures(configs []*Config, publicKey string) error {
 	for i, cfg := range configs {
-		if cfg.Meta.Signature == "" {
-			continue
-		}
-
 		if err := VerifyConfigSignature(cfg, publicKey); err != nil {
 			return fmt.Errorf("signature verification failed at index %d: %w", i, err)
 		}

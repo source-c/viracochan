@@ -155,6 +155,28 @@ err = manager.Verify(cfg, signer.PublicKey())
 err = viracochan.VerifyConfigSignature(cfg, publicKey)
 ```
 
+Signatures are only checked on read when you ask for it. To make a manager
+reject anything not signed by a trusted key (including configs whose signature
+was stripped), enable verification:
+
+```go
+manager, err := viracochan.NewManager(
+    storage,
+    viracochan.WithSignatureVerification(trustedPublicKey), // one or more keys
+)
+
+// With no keys given, the configured signer's own public key is trusted
+manager, err = viracochan.NewManager(
+    storage,
+    viracochan.WithSigner(signer),
+    viracochan.WithSignatureVerification(),
+)
+```
+
+Unsigned configs then fail with `ErrSignatureRequired` on `Get`, `GetLatest`,
+`GetHistory`, `Reconstruct`, `ValidateChain`, `Import`, `Update` and
+`Rollback`. `VerifyChainSignatures` likewise fails on any unsigned config.
+
 If a config's `SigAlg` contains an unrecognised value, verification returns
 `ErrUnsupportedSignatureAlgorithm`.
 

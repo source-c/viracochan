@@ -18,7 +18,11 @@ type Manager struct {
 	configStore *ConfigStorage
 	signer      *Signer
 	mu          sync.RWMutex
+	cacheMu     sync.Mutex // guards cache; readers holding mu.RLock also populate it
 	cache       map[string]*Config
+
+	verifySignatures bool
+	trustedKeys      []string
 }
 
 // NewManager creates new configuration manager
@@ -36,6 +40,13 @@ func NewManager(storage Storage, opts ...ManagerOption) (*Manager, error) {
 		}
 	}
 
+	if m.verifySignatures && len(m.trustedKeys) == 0 {
+		if m.signer == nil {
+			return nil, errors.New("signature verification requires trusted public keys or a signer")
+		}
+		m.trustedKeys = []string{m.signer.PublicKey()}
+	}
+
 	return m, nil
 }
 
@@ -50,6 +61,61 @@ func WithSigner(signer *Signer) ManagerOption {
 	}
 }
 
+// WithSignatureVerification makes the manager reject any configuration that
+// is not signed by one of the given public keys. It applies to everything the
+// manager reads or accepts: Get, GetLatest, GetHistory, Reconstruct,
+// ValidateChain, Import, Export, Update and Rollback. Unsigned configurations
+// fail with ErrSignatureRequired.
+//
+// With no keys given, the public key of the signer configured via WithSigner
+// is trusted. Without this option signatures are not checked on read; checksums
+// alone do not protect against someone who can rewrite the storage.
+func WithSignatureVerification(publicKeys ...string) ManagerOption {
+	return func(m *Manager) error {
+		m.verifySignatures = true
+		m.trustedKeys = append(m.trustedKeys, publicKeys...)
+		return nil
+	}
+}
+
+// checkSignature enforces the signature policy set by
+// WithSignatureVerification. It is a no-op when verification is disabled.
+func (m *Manager) checkSignature(cfg *Config) error {
+	if !m.verifySignatures {
+		return nil
+	}
+	if cfg.Meta.Signature == "" {
+		return fmt.Errorf("%w: config version %d is unsigned", ErrSignatureRequired, cfg.Meta.Version)
+	}
+
+	var lastErr error
+	for _, key := range m.trustedKeys {
+		if lastErr = VerifyConfigSignature(cfg, key); lastErr == nil {
+			return nil
+		}
+	}
+	return fmt.Errorf("config version %d is not signed by a trusted key: %w", cfg.Meta.Version, lastErr)
+}
+
+func (m *Manager) cacheGet(id string) (*Config, bool) {
+	m.cacheMu.Lock()
+	defer m.cacheMu.Unlock()
+	cfg, ok := m.cache[id]
+	return cfg, ok
+}
+
+func (m *Manager) cacheSet(id string, cfg *Config) {
+	m.cacheMu.Lock()
+	defer m.cacheMu.Unlock()
+	m.cache[id] = cfg
+}
+
+func (m *Manager) cacheReset() {
+	m.cacheMu.Lock()
+	defer m.cacheMu.Unlock()
+	m.cache = make(map[string]*Config)
+}
+
 // WithJournalPath sets custom journal path
 func WithJournalPath(path string) ManagerOption {
 	return func(m *Manager) error {
@@ -58,10 +124,17 @@ func WithJournalPath(path string) ManagerOption {
 	}
 }
 
-// Create creates new configuration
+// Create creates new configuration. It fails with ErrAlreadyExists if a
+// configuration with this ID is already present; use Update to add a version.
 func (m *Manager) Create(ctx context.Context, id string, content interface{}) (*Config, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+
+	if _, err := m.getLatest(ctx, id); err == nil {
+		return nil, fmt.Errorf("%w: %q", ErrAlreadyExists, id)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
 
 	data, err := json.Marshal(content)
 	if err != nil {
@@ -103,7 +176,7 @@ func (m *Manager) Create(ctx context.Context, id string, content interface{}) (*
 		return nil, err
 	}
 
-	m.cache[id] = cfg
+	m.cacheSet(id, cfg)
 	return cfg, nil
 }
 
@@ -155,7 +228,7 @@ func (m *Manager) Update(ctx context.Context, id string, content interface{}) (*
 		return nil, err
 	}
 
-	m.cache[id] = newCfg
+	m.cacheSet(id, newCfg)
 	return newCfg, nil
 }
 
@@ -164,7 +237,19 @@ func (m *Manager) Get(ctx context.Context, id string, version uint64) (*Config, 
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 
-	return m.configStore.Load(ctx, id, version)
+	return m.loadVersion(ctx, id, version)
+}
+
+// loadVersion loads a stored version and applies the signature policy.
+func (m *Manager) loadVersion(ctx context.Context, id string, version uint64) (*Config, error) {
+	cfg, err := m.configStore.Load(ctx, id, version)
+	if err != nil {
+		return nil, err
+	}
+	if err := m.checkSignature(cfg); err != nil {
+		return nil, err
+	}
+	return cfg, nil
 }
 
 // GetLatest retrieves latest version of configuration
@@ -176,7 +261,7 @@ func (m *Manager) GetLatest(ctx context.Context, id string) (*Config, error) {
 }
 
 func (m *Manager) getLatest(ctx context.Context, id string) (*Config, error) {
-	if cfg, ok := m.cache[id]; ok {
+	if cfg, ok := m.cacheGet(id); ok {
 		return cfg, nil
 	}
 
@@ -184,8 +269,11 @@ func (m *Manager) getLatest(ctx context.Context, id string) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := m.checkSignature(cfg); err != nil {
+		return nil, err
+	}
 
-	m.cache[id] = cfg
+	m.cacheSet(id, cfg)
 	return cfg, nil
 }
 
@@ -209,6 +297,9 @@ func (m *Manager) GetHistory(ctx context.Context, id string) ([]*Config, error) 
 		cfg, err := m.configStore.Load(ctx, id, v)
 		if err != nil {
 			continue
+		}
+		if err := m.checkSignature(cfg); err != nil {
+			return nil, err
 		}
 		configs = append(configs, cfg)
 	}
@@ -235,7 +326,20 @@ func (m *Manager) ValidateChain(ctx context.Context, id string) error {
 		return err
 	}
 
-	return m.journal.ValidateChain(ordered)
+	if err := m.journal.ValidateChain(ordered); err != nil {
+		return err
+	}
+
+	for _, entry := range ordered {
+		if entry.Config == nil {
+			continue
+		}
+		if err := m.checkSignature(entry.Config); err != nil {
+			return err
+		}
+	}
+
+	return nil
 }
 
 // Reconstruct rebuilds state from journal and scattered files
@@ -247,8 +351,11 @@ func (m *Manager) Reconstruct(ctx context.Context, id string) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := m.checkSignature(cfg); err != nil {
+		return nil, err
+	}
 
-	m.cache[id] = cfg
+	m.cacheSet(id, cfg)
 	return cfg, nil
 }
 
@@ -277,6 +384,9 @@ func (m *Manager) Import(ctx context.Context, id string, data []byte) error {
 
 	if err := cfg.Validate(); err != nil {
 		return fmt.Errorf("invalid configuration: %w", err)
+	}
+	if err := m.checkSignature(&cfg); err != nil {
+		return err
 	}
 
 	key := m.configStore.makeKey(id, cfg.Meta.Version)
@@ -315,7 +425,7 @@ func (m *Manager) Import(ctx context.Context, id string, data []byte) error {
 		return err
 	}
 
-	m.cache[id] = &cfg
+	m.cacheSet(id, &cfg)
 	return nil
 }
 
@@ -350,13 +460,10 @@ func (m *Manager) List(ctx context.Context) ([]string, error) {
 	return ids, nil
 }
 
-// Verify verifies configuration signature
+// Verify verifies configuration signature. Only the public key is needed, so
+// it works on managers without a signer.
 func (m *Manager) Verify(cfg *Config, publicKey string) error {
-	if m.signer == nil {
-		return errors.New("no signer configured")
-	}
-
-	return m.signer.Verify(cfg, publicKey)
+	return VerifyConfigSignature(cfg, publicKey)
 }
 
 // Watch watches for configuration changes
@@ -408,7 +515,7 @@ func (m *Manager) Rollback(ctx context.Context, id string, version uint64) (*Con
 	defer m.mu.Unlock()
 
 	// Get the content from the target version
-	targetCfg, err := m.configStore.Load(ctx, id, version)
+	targetCfg, err := m.loadVersion(ctx, id, version)
 	if err != nil {
 		return nil, err
 	}
@@ -453,6 +560,6 @@ func (m *Manager) Rollback(ctx context.Context, id string, version uint64) (*Con
 		return nil, err
 	}
 
-	m.cache[id] = newCfg
+	m.cacheSet(id, newCfg)
 	return newCfg, nil
 }

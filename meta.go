@@ -1,11 +1,13 @@
 package viracochan
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"reflect"
 	"sort"
 	"strings"
@@ -16,7 +18,10 @@ var (
 	ErrChecksumMismatch = errors.New("checksum mismatch")
 	ErrInvalidChain     = errors.New("invalid chain")
 	ErrVersionConflict  = errors.New("version conflict")
+	ErrAlreadyExists    = errors.New("configuration already exists")
 )
+
+var jsonNumberType = reflect.TypeOf(json.Number(""))
 
 // Meta holds versioning and integrity metadata for configurations
 type Meta struct {
@@ -135,6 +140,57 @@ func canonicalJSON(v interface{}) ([]byte, error) {
 	return json.Marshal(normalized)
 }
 
+// decodeCanonicalJSON decodes raw JSON for canonicalization. Integer literals
+// are kept exactly as written, so values beyond 2^53 are not rounded through
+// float64 (which would let distinct contents share a checksum). All other
+// numbers are normalized through float64, so that equivalent spellings such as
+// 100, 100.0 and 1e2 canonicalize identically.
+func decodeCanonicalJSON(data []byte) (interface{}, error) {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+
+	var v interface{}
+	if err := dec.Decode(&v); err != nil {
+		return nil, err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, errors.New("invalid JSON: unexpected data after top-level value")
+	}
+
+	return canonicalizeNumbers(v)
+}
+
+func canonicalizeNumbers(v interface{}) (interface{}, error) {
+	switch t := v.(type) {
+	case json.Number:
+		if isIntegerLiteral(string(t)) {
+			return t, nil
+		}
+		return t.Float64()
+	case map[string]interface{}:
+		for k, e := range t {
+			ne, err := canonicalizeNumbers(e)
+			if err != nil {
+				return nil, err
+			}
+			t[k] = ne
+		}
+	case []interface{}:
+		for i, e := range t {
+			ne, err := canonicalizeNumbers(e)
+			if err != nil {
+				return nil, err
+			}
+			t[i] = ne
+		}
+	}
+	return v, nil
+}
+
+func isIntegerLiteral(s string) bool {
+	return s != "" && !strings.ContainsAny(s, ".eE")
+}
+
 // normalizeValue recursively normalizes for canonical JSON
 func normalizeValue(v reflect.Value) (interface{}, error) {
 	if !v.IsValid() {
@@ -146,6 +202,11 @@ func normalizeValue(v reflect.Value) (interface{}, error) {
 			return nil, nil
 		}
 		v = v.Elem()
+	}
+
+	// Integer literals preserved by decodeCanonicalJSON are emitted verbatim.
+	if v.Type() == jsonNumberType {
+		return v.Interface(), nil
 	}
 
 	switch v.Kind() {
@@ -219,8 +280,8 @@ func normalizeValue(v reflect.Value) (interface{}, error) {
 
 			// Special handling for json.RawMessage fields
 			if fv.Type() == reflect.TypeOf(json.RawMessage{}) && fv.Len() > 0 {
-				var parsed interface{}
-				if err := json.Unmarshal(fv.Bytes(), &parsed); err != nil {
+				parsed, err := decodeCanonicalJSON(fv.Bytes())
+				if err != nil {
 					return nil, err
 				}
 				nv, err := normalizeValue(reflect.ValueOf(parsed))
@@ -244,8 +305,8 @@ func normalizeValue(v reflect.Value) (interface{}, error) {
 				if len(rm) == 0 {
 					return nil, nil
 				}
-				var result interface{}
-				if err := json.Unmarshal(rm, &result); err != nil {
+				result, err := decodeCanonicalJSON(rm)
+				if err != nil {
 					return nil, err
 				}
 				return normalizeValue(reflect.ValueOf(result))
@@ -256,11 +317,7 @@ func normalizeValue(v reflect.Value) (interface{}, error) {
 				if err != nil {
 					return nil, err
 				}
-				var result interface{}
-				if err := json.Unmarshal(b, &result); err != nil {
-					return nil, err
-				}
-				return result, nil
+				return decodeCanonicalJSON(b)
 			}
 		}
 		return fmt.Sprintf("%v", v.Interface()), nil

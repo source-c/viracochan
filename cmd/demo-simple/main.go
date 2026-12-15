@@ -10,6 +10,13 @@ import (
 	"github.com/source-c/viracochan"
 )
 
+const (
+	// configID is the configuration this demo manages.
+	configID = "app-settings"
+	// exportFile is where the latest version is exported, in the current directory.
+	exportFile = configID + "-export.json"
+)
+
 func main() {
 	ctx := context.Background()
 
@@ -42,9 +49,6 @@ func main() {
 	if err != nil {
 		log.Fatal("Failed to create manager:", err)
 	}
-
-	// Configuration ID
-	configID := "app-settings"
 
 	// Check if config exists
 	existing, err := manager.GetLatest(ctx, configID)
@@ -129,10 +133,17 @@ func main() {
 		log.Fatal("Failed to export:", err)
 	}
 
-	// Save to file
-	exportFile := fmt.Sprintf("%s-export.json", configID)
-	if err := os.WriteFile(exportFile, exported, 0o600); err != nil {
+	// Save to file in the current directory. Opening it as an os.Root confines
+	// the write to that directory.
+	cwd, err := os.OpenRoot(".")
+	if err != nil {
+		log.Fatal("Failed to open current directory:", err)
+	}
+	if err := cwd.WriteFile(exportFile, exported, 0o600); err != nil {
 		log.Fatal("Failed to save export:", err)
+	}
+	if err := cwd.Close(); err != nil {
+		log.Fatal("Failed to close current directory:", err)
 	}
 
 	fmt.Printf("\nExported to %s\n", exportFile)

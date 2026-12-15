@@ -26,6 +26,15 @@ import (
 	"github.com/source-c/viracochan"
 )
 
+// Keys and values of the sample configuration documents.
+const (
+	keyID        = "id"
+	keyEmail     = "email"
+	keySSN       = "ssn"
+	keyData      = "data"
+	sampleAPIKey = "sk-1234567890abcdef"
+)
+
 // EncryptedStorage wraps any storage backend with encryption
 type EncryptedStorage struct {
 	backend  viracochan.Storage
@@ -231,8 +240,12 @@ func (is *IntegrityStorage) Write(ctx context.Context, path string, data []byte)
 	hash := sha256.Sum256(data)
 	checksum := hex.EncodeToString(hash[:])
 
-	// Combine data with checksum
-	combined := append(data, []byte("\n---CHECKSUM---\n"+checksum)...) //nolint:gocritic // appendAssign is intended here
+	// Combine data with checksum. Build a new slice: appending to data
+	// directly could write into spare capacity of the caller's slice.
+	trailer := "\n---CHECKSUM---\n" + checksum
+	combined := make([]byte, 0, len(data)+len(trailer))
+	combined = append(combined, data...)
+	combined = append(combined, trailer...)
 
 	is.mu.Lock()
 	is.checksums[path] = checksum
@@ -353,7 +366,7 @@ func main() {
 	configID := "sensitive-config"
 	sensitiveData := map[string]interface{}{
 		"credentials": map[string]interface{}{
-			"api_key":           "sk-1234567890abcdef",
+			"api_key":           sampleAPIKey,
 			"api_secret":        "super-secret-value-that-should-be-encrypted",
 			"database_password": "P@ssw0rd123!",
 		},
@@ -364,14 +377,14 @@ func main() {
 		"personal_data": map[string]interface{}{
 			"users": []map[string]interface{}{
 				{
-					"id":    "user-001",
-					"email": "alice@example.com",
-					"ssn":   "123-45-6789",
+					keyID:    "user-001",
+					keyEmail: "alice@example.com",
+					keySSN:   "123-45-6789",
 				},
 				{
-					"id":    "user-002",
-					"email": "bob@example.com",
-					"ssn":   "987-65-4321",
+					keyID:    "user-002",
+					keyEmail: "bob@example.com",
+					keySSN:   "987-65-4321",
 				},
 			},
 		},
@@ -422,8 +435,8 @@ func main() {
 
 	// Create another config
 	testConfig := map[string]interface{}{
-		"test": "integrity check",
-		"data": "should be protected",
+		"test":  "integrity check",
+		keyData: "should be protected",
 	}
 
 	testCfg, err := manager.Create(ctx, "test-config", testConfig)
@@ -459,7 +472,7 @@ func main() {
 	for _, size := range sizes {
 		data := map[string]interface{}{
 			"size_test": size,
-			"data":      strings.Repeat("X", size),
+			keyData:     strings.Repeat("X", size),
 		}
 
 		start := time.Now()
@@ -586,7 +599,7 @@ func main() {
 		}
 
 		if creds, ok := content["credentials"].(map[string]interface{}); ok {
-			if apiKey, ok := creds["api_key"].(string); ok && apiKey == "sk-1234567890abcdef" {
+			if apiKey, ok := creds["api_key"].(string); ok && apiKey == sampleAPIKey {
 				fmt.Println("✓ Sensitive data correctly decrypted and accessible")
 			} else {
 				fmt.Println("✗ Sensitive data not properly decrypted")

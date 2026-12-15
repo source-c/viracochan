@@ -4,17 +4,45 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"log"
-	"math/rand"
+	"math/big"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/source-c/viracochan"
+)
+
+// Keys and values of the sample configuration documents.
+const (
+	metricDisk          = "disk"
+	metricMemory        = "memory"
+	metricNetwork       = "network"
+	keyVersion          = "version"
+	keyDatabase         = "database"
+	keyHost             = "host"
+	keyPort             = "port"
+	keyCache            = "cache"
+	keyEnabled          = "enabled"
+	keySSL              = "ssl"
+	keyTTL              = "ttl"
+	keyPoolMin          = "pool_min"
+	keyPoolMax          = "pool_max"
+	keyBackend          = "backend"
+	keyMonitoring       = "monitoring"
+	keyMetrics          = "metrics"
+	keyInterval         = "interval"
+	keyPrimary          = "primary"
+	keyWeight           = "weight"
+	hostProduction      = "db.production.local"
+	hostPrimary         = "db-primary.production.local"
+	backendRedisCluster = "redis-cluster"
+	metricCPU           = "cpu"
 )
 
 func main() {
@@ -58,98 +86,98 @@ func main() {
 	configID := "critical-config"
 	versions := []map[string]interface{}{
 		{
-			"version": "1.0.0",
-			"database": map[string]interface{}{
-				"host": "localhost",
-				"port": 5432,
+			keyVersion: "1.0.0",
+			keyDatabase: map[string]interface{}{
+				keyHost: "localhost",
+				keyPort: 5432,
 			},
-			"cache": map[string]interface{}{
-				"enabled": false,
-			},
-		},
-		{
-			"version": "1.1.0",
-			"database": map[string]interface{}{
-				"host": "db.production.local",
-				"port": 5432,
-				"ssl":  true,
-			},
-			"cache": map[string]interface{}{
-				"enabled": true,
-				"ttl":     300,
+			keyCache: map[string]interface{}{
+				keyEnabled: false,
 			},
 		},
 		{
-			"version": "1.2.0",
-			"database": map[string]interface{}{
-				"host":     "db.production.local",
-				"port":     5432,
-				"ssl":      true,
-				"pool_min": 5,
-				"pool_max": 20,
+			keyVersion: "1.1.0",
+			keyDatabase: map[string]interface{}{
+				keyHost: hostProduction,
+				keyPort: 5432,
+				keySSL:  true,
 			},
-			"cache": map[string]interface{}{
-				"enabled": true,
-				"ttl":     600,
-				"backend": "redis",
-			},
-			"monitoring": map[string]interface{}{
-				"enabled":  true,
-				"interval": 60,
+			keyCache: map[string]interface{}{
+				keyEnabled: true,
+				keyTTL:     300,
 			},
 		},
 		{
-			"version": "2.0.0",
-			"database": map[string]interface{}{
-				"primary": map[string]interface{}{
-					"host": "db-primary.production.local",
-					"port": 5432,
+			keyVersion: "1.2.0",
+			keyDatabase: map[string]interface{}{
+				keyHost:    hostProduction,
+				keyPort:    5432,
+				keySSL:     true,
+				keyPoolMin: 5,
+				keyPoolMax: 20,
+			},
+			keyCache: map[string]interface{}{
+				keyEnabled: true,
+				keyTTL:     600,
+				keyBackend: "redis",
+			},
+			keyMonitoring: map[string]interface{}{
+				keyEnabled:  true,
+				keyInterval: 60,
+			},
+		},
+		{
+			keyVersion: "2.0.0",
+			keyDatabase: map[string]interface{}{
+				keyPrimary: map[string]interface{}{
+					keyHost: hostPrimary,
+					keyPort: 5432,
 				},
 				"replica": map[string]interface{}{
-					"host": "db-replica.production.local",
-					"port": 5432,
+					keyHost: "db-replica.production.local",
+					keyPort: 5432,
 				},
-				"ssl":      true,
-				"pool_min": 10,
-				"pool_max": 50,
+				keySSL:     true,
+				keyPoolMin: 10,
+				keyPoolMax: 50,
 			},
-			"cache": map[string]interface{}{
-				"enabled": true,
-				"ttl":     1800,
-				"backend": "redis-cluster",
+			keyCache: map[string]interface{}{
+				keyEnabled: true,
+				keyTTL:     1800,
+				keyBackend: backendRedisCluster,
 			},
-			"monitoring": map[string]interface{}{
-				"enabled":  true,
-				"interval": 30,
-				"metrics":  []string{"cpu", "memory", "disk", "network"},
+			keyMonitoring: map[string]interface{}{
+				keyEnabled:  true,
+				keyInterval: 30,
+				keyMetrics:  []string{metricCPU, metricMemory, metricDisk, metricNetwork},
 			},
 		},
 		{
-			"version": "2.1.0",
-			"database": map[string]interface{}{
-				"primary": map[string]interface{}{
-					"host": "db-primary.production.local",
-					"port": 5432,
+			keyVersion: "2.1.0",
+			keyDatabase: map[string]interface{}{
+				keyPrimary: map[string]interface{}{
+					keyHost: hostPrimary,
+					keyPort: 5432,
 				},
 				"replicas": []map[string]interface{}{
-					{"host": "db-replica-1.production.local", "port": 5432, "weight": 1},
-					{"host": "db-replica-2.production.local", "port": 5432, "weight": 2},
+					{keyHost: "db-replica-1.production.local", keyPort: 5432, keyWeight: 1},
+					{keyHost: "db-replica-2.production.local", keyPort: 5432, keyWeight: 2},
 				},
-				"ssl":      true,
-				"pool_min": 10,
-				"pool_max": 100,
+				keySSL:     true,
+				keyPoolMin: 10,
+				keyPoolMax: 100,
 			},
-			"cache": map[string]interface{}{
-				"enabled": true,
-				"ttl":     3600,
-				"backend": "redis-cluster",
-				"nodes":   3,
+			keyCache: map[string]interface{}{
+				keyEnabled: true,
+				keyTTL:     3600,
+				keyBackend: backendRedisCluster,
+				"nodes":    3,
 			},
-			"monitoring": map[string]interface{}{
-				"enabled":  true,
-				"interval": 30,
-				"metrics":  []string{"cpu", "memory", "disk", "network", "latency"},
-				"alerting": true,
+			keyMonitoring: map[string]interface{}{
+				keyEnabled:  true,
+				keyInterval: 30,
+				keyMetrics:  []string{metricCPU, metricMemory, metricDisk, metricNetwork, "latency"},
+				"alerting":  true,
 			},
 			"features": map[string]bool{
 				"new_ui":        true,
@@ -171,7 +199,7 @@ func main() {
 		}
 		fmt.Printf("Created v%d: %s (cs: %s)\n",
 			lastCfg.Meta.Version,
-			content["version"],
+			content[keyVersion],
 			lastCfg.Meta.CS[:8]+"...")
 		time.Sleep(100 * time.Millisecond) // Ensure different timestamps
 	}
@@ -188,7 +216,7 @@ func main() {
 	if *chaos {
 		// Disaster 1: Corrupt journal entries
 		fmt.Println("\n[Disaster 1] Corrupting journal entries...")
-		corruptJournal(filepath.Join(*dataDir, "primary.journal"))
+		corruptJournal(*dataDir, "primary.journal")
 
 		// Disaster 2: Delete random config files
 		fmt.Println("[Disaster 2] Deleting random configuration files...")
@@ -374,7 +402,7 @@ func main() {
 			if err := json.Unmarshal(reconstructed.Content, &content); err != nil {
 				log.Printf("Failed to unmarshal content: %v", err)
 			}
-			fmt.Printf("\nRecovered configuration (version %s):\n", content["version"])
+			fmt.Printf("\nRecovered configuration (version %s):\n", content[keyVersion])
 			prettyJSON, _ := json.MarshalIndent(content, "  ", "  ")
 			fmt.Printf("  %s\n", prettyJSON)
 		}
@@ -409,9 +437,16 @@ func main() {
 	fmt.Println("\n✓ Disaster recovery demo completed")
 }
 
-func corruptJournal(path string) {
-	// #nosec G304 - path is controlled and used only for demo corruption simulation
-	data, err := os.ReadFile(path)
+// corruptJournal damages the named journal inside dir. The directory is opened
+// as an os.Root, so the file access cannot leave it whatever name is given.
+func corruptJournal(dir, name string) {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return
+	}
+	defer root.Close()
+
+	data, err := root.ReadFile(name)
 	if err != nil {
 		return
 	}
@@ -419,8 +454,7 @@ func corruptJournal(path string) {
 	lines := strings.Split(string(data), "\n")
 	if len(lines) > 2 {
 		// Corrupt a random line
-		// #nosec G404 - weak RNG is fine for demo corruption simulation
-		idx := rand.Intn(len(lines)-1) + 1
+		idx := randomInt(len(lines)-1) + 1
 		if lines[idx] != "" {
 			// Corrupt the JSON by removing closing brace
 			lines[idx] = strings.TrimSuffix(lines[idx], "}")
@@ -430,7 +464,7 @@ func corruptJournal(path string) {
 	// Add some garbage data
 	lines = append(lines, "CORRUPTED_DATA_HERE", "{invalid json}")
 
-	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")), 0o600); err != nil {
+	if err := root.WriteFile(name, []byte(strings.Join(lines, "\n")), 0o600); err != nil {
 		log.Printf("Failed to write corrupted file: %v", err)
 	}
 }
@@ -449,8 +483,7 @@ func deleteRandomConfigs(dataDir, configID string) {
 	}
 
 	for i := 0; i < deleteCount && i < len(files); i++ {
-		// #nosec G404 - weak RNG is fine for demo file deletion simulation
-		idx := rand.Intn(len(files))
+		idx := randomInt(len(files))
 		os.Remove(files[idx])
 		files = append(files[:idx], files[idx+1:]...)
 	}
@@ -478,8 +511,7 @@ func scrambleTimestamps(dataDir string) {
 	// This simulates clock skew or filesystem timestamp corruption
 	files, _ := filepath.Glob(filepath.Join(dataDir, "configs", "*", "*.json"))
 	for _, file := range files {
-		// #nosec G404 - weak RNG is fine for demo timestamp simulation
-		randomTime := time.Now().Add(time.Duration(rand.Intn(3600)) * time.Second)
+		randomTime := time.Now().Add(time.Duration(randomInt(3600)) * time.Second)
 		if err := os.Chtimes(file, randomTime, randomTime); err != nil {
 			log.Printf("Failed to change file times: %v", err)
 		}
@@ -500,4 +532,14 @@ func countFiles(dir, pattern string) int {
 		return 0
 	}
 	return len(files)
+}
+
+// randomInt returns a uniformly distributed integer in [0, n), drawn from the
+// operating system's cryptographically secure random source. n must be positive.
+func randomInt(n int) int {
+	v, err := rand.Int(rand.Reader, big.NewInt(int64(n)))
+	if err != nil {
+		log.Fatal("Failed to read random number:", err)
+	}
+	return int(v.Int64())
 }

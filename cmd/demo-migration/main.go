@@ -17,6 +17,18 @@ import (
 	"github.com/source-c/viracochan"
 )
 
+// Keys of the sample configuration documents.
+const (
+	keyEnvironment = "environment"
+	keyAPI         = "api"
+	keyEndpoint    = "endpoint"
+	keyTimeout     = "timeout"
+	keyRateLimit   = "rateLimit"
+	keyDatabase    = "database"
+	keyHost        = "host"
+	keyPort        = "port"
+)
+
 // S3Storage simulates cloud storage with latency and potential failures
 type S3Storage struct {
 	viracochan.Storage
@@ -201,35 +213,35 @@ func main() {
 	configID := "production-config"
 	configs := []map[string]interface{}{
 		{
-			"environment": "development",
-			"api": map[string]interface{}{
-				"endpoint": "http://localhost:8080",
-				"timeout":  30,
+			keyEnvironment: "development",
+			keyAPI: map[string]interface{}{
+				keyEndpoint: "http://localhost:8080",
+				keyTimeout:  30,
 			},
 		},
 		{
-			"environment": "staging",
-			"api": map[string]interface{}{
-				"endpoint":  "https://staging.example.com",
-				"timeout":   60,
-				"rateLimit": 100,
+			keyEnvironment: "staging",
+			keyAPI: map[string]interface{}{
+				keyEndpoint:  "https://staging.example.com",
+				keyTimeout:   60,
+				keyRateLimit: 100,
 			},
-			"database": map[string]interface{}{
-				"host": "staging-db.example.com",
-				"port": 5432,
+			keyDatabase: map[string]interface{}{
+				keyHost: "staging-db.example.com",
+				keyPort: 5432,
 			},
 		},
 		{
-			"environment": "production",
-			"api": map[string]interface{}{
-				"endpoint":  "https://api.example.com",
-				"timeout":   30,
-				"rateLimit": 1000,
-				"cache":     true,
+			keyEnvironment: "production",
+			keyAPI: map[string]interface{}{
+				keyEndpoint:  "https://api.example.com",
+				keyTimeout:   30,
+				keyRateLimit: 1000,
+				"cache":      true,
 			},
-			"database": map[string]interface{}{
-				"host": "prod-db.example.com",
-				"port": 5432,
+			keyDatabase: map[string]interface{}{
+				keyHost: "prod-db.example.com",
+				keyPort: 5432,
 				"replicas": []string{
 					"replica1.example.com",
 					"replica2.example.com",
@@ -255,7 +267,7 @@ func main() {
 		}
 		fmt.Printf("  v%d: %s environment (cs: %s)\n",
 			cfg.Meta.Version,
-			config["environment"],
+			config[keyEnvironment],
 			cfg.Meta.CS[:8]+"...")
 	}
 

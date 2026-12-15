@@ -105,7 +105,7 @@ fmt: .build-fmt-tools
 	@if [ ! -f $(BIN_DIR)/golangci-lint ]; then \
 		echo "$(GREEN)# Installing golangci-lint binary...$(NOCOLOR)"; \
 		mkdir -p $(BIN_DIR); \
-		curl -sSfL https://raw.githubusercontent.com/golangci/golangci-lint/master/install.sh | sh -s -- -b $(BIN_DIR); \
+		GOBIN=$(abspath $(BIN_DIR)) go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@latest; \
 	fi
 
 .PHONY: lint

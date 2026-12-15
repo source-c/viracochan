@@ -17,6 +17,21 @@ import (
 	"github.com/source-c/viracochan"
 )
 
+// Keys and values of the sample configuration documents and audit events.
+const (
+	keyEncryption     = "encryption"
+	keyVersion        = "version"
+	keySecurity       = "security"
+	keyMFARequired    = "mfa_required"
+	keySessionTimeout = "session_timeout"
+	keyCompliance     = "compliance"
+	keyGDPR           = "gdpr"
+	keyHIPAA          = "hipaa"
+	keySOX            = "sox"
+	encryptionAES256  = "AES-256"
+	actionUpdate      = "UPDATE"
+)
+
 type AuditEvent struct {
 	Timestamp       time.Time              `json:"timestamp"`
 	Actor           string                 `json:"actor"`
@@ -58,10 +73,10 @@ func (a *AuditLog) GenerateReport() string {
 	var report strings.Builder
 
 	report.WriteString("=== AUDIT REPORT ===\n")
-	report.WriteString(fmt.Sprintf("Total Events: %d\n", len(a.Events)))
-	report.WriteString(fmt.Sprintf("Period: %s to %s\n\n",
+	fmt.Fprintf(&report, "Total Events: %d\n", len(a.Events))
+	fmt.Fprintf(&report, "Period: %s to %s\n\n",
 		a.Events[0].Timestamp.Format(time.RFC3339),
-		a.Events[len(a.Events)-1].Timestamp.Format(time.RFC3339)))
+		a.Events[len(a.Events)-1].Timestamp.Format(time.RFC3339))
 
 	// Group by actor
 	byActor := make(map[string][]AuditEvent)
@@ -71,7 +86,7 @@ func (a *AuditLog) GenerateReport() string {
 
 	report.WriteString("Activity by Actor:\n")
 	for actor, events := range byActor {
-		report.WriteString(fmt.Sprintf("  %s: %d actions\n", actor, len(events)))
+		fmt.Fprintf(&report, "  %s: %d actions\n", actor, len(events))
 	}
 
 	// Compliance summary
@@ -85,8 +100,8 @@ func (a *AuditLog) GenerateReport() string {
 			nonCompliant++
 		}
 	}
-	report.WriteString(fmt.Sprintf("  Compliant: %d\n", compliant))
-	report.WriteString(fmt.Sprintf("  Non-Compliant: %d\n", nonCompliant))
+	fmt.Fprintf(&report, "  Compliant: %d\n", compliant)
+	fmt.Fprintf(&report, "  Non-Compliant: %d\n", nonCompliant)
 
 	return report.String()
 }
@@ -131,7 +146,6 @@ func (c *ComplianceChecker) Check(cfg *viracochan.Config) map[string]bool {
 	return results
 }
 
-// nolint:gocyclo // complex logic is fine for demo
 func main() {
 	var (
 		dataDir = flag.String("dir", "./audit-demo", "data directory")
@@ -153,90 +167,124 @@ func main() {
 		log.Fatal("Failed to create storage:", err)
 	}
 
-	auditLog := NewAuditLog(storage)
-	complianceChecker := NewComplianceChecker()
+	d := &auditDemo{
+		dataDir:  *dataDir,
+		configID: "compliance-config",
+		auditLog: NewAuditLog(storage),
+		checker:  NewComplianceChecker(),
+	}
 
-	// Create signers for different actors
-	signers := make([]*viracochan.Signer, *actors)
-	actorNames := make([]string, *actors)
-	for i := 0; i < *actors; i++ {
+	d.createActors(*actors)
+	d.createInitialConfig(ctx, storage)
+	d.applyUpdates(ctx, storage, *actors)
+	d.rollback(ctx)
+	history := d.verifyChain(ctx)
+	d.analyzeCompliance()
+	d.analyzeForensics()
+	d.exportReport(history)
+}
+
+// auditDemo carries the state shared by the phases of the demo.
+type auditDemo struct {
+	dataDir  string
+	configID string
+
+	auditLog *AuditLog
+	checker  *ComplianceChecker
+
+	signers    []*viracochan.Signer
+	actorNames []string
+	managers   []*viracochan.Manager // one per actor, in actor order
+}
+
+// createActors creates one signer per simulated actor.
+func (d *auditDemo) createActors(actors int) {
+	// Create d.signers for different actors
+	d.signers = make([]*viracochan.Signer, actors)
+	d.actorNames = make([]string, actors)
+	for i := 0; i < actors; i++ {
 		signer, err := viracochan.NewSigner()
 		if err != nil {
 			log.Fatal("Failed to create signer:", err)
 		}
-		signers[i] = signer
-		actorNames[i] = fmt.Sprintf("actor-%d", i+1)
+		d.signers[i] = signer
+		d.actorNames[i] = fmt.Sprintf("actor-%d", i+1)
 		fmt.Printf("Actor %d: %s (pubkey: %s)\n",
-			i+1, actorNames[i], signer.PublicKey()[:12]+"...")
+			i+1, d.actorNames[i], signer.PublicKey()[:12]+"...")
 	}
+}
 
+// createInitialConfig has the first actor create the configuration.
+func (d *auditDemo) createInitialConfig(ctx context.Context, storage viracochan.Storage) {
 	// Phase 1: Initial configuration by Actor 1
 	fmt.Println("\n--- Phase 1: Initial Configuration ---")
 
 	manager1, err := viracochan.NewManager(
 		storage,
-		viracochan.WithSigner(signers[0]),
+		viracochan.WithSigner(d.signers[0]),
 		viracochan.WithJournalPath("actor-1.journal"),
 	)
 	if err != nil {
 		log.Fatal("Failed to create manager:", err)
 	}
 
-	configID := "compliance-config"
 	initialConfig := map[string]interface{}{
-		"version": "1.0.0",
-		"security": map[string]interface{}{
-			"encryption":      "AES-256",
-			"mfa_required":    true,
-			"session_timeout": 3600,
+		keyVersion: "1.0.0",
+		keySecurity: map[string]interface{}{
+			keyEncryption:     encryptionAES256,
+			keyMFARequired:    true,
+			keySessionTimeout: 3600,
 		},
-		"compliance": map[string]interface{}{
-			"gdpr":  true,
-			"hipaa": false,
-			"sox":   true,
+		keyCompliance: map[string]interface{}{
+			keyGDPR:  true,
+			keyHIPAA: false,
+			keySOX:   true,
 		},
-		"created_by": actorNames[0],
+		"created_by": d.actorNames[0],
 		"created_at": time.Now().UTC().Format(time.RFC3339),
 	}
 
-	cfg, err := manager1.Create(ctx, configID, initialConfig)
+	cfg, err := manager1.Create(ctx, d.configID, initialConfig)
 	if err != nil {
 		log.Fatal("Failed to create config:", err)
 	}
 
 	// Record audit event
-	if err := auditLog.Record(AuditEvent{
+	if err := d.auditLog.Record(AuditEvent{
 		Timestamp:       time.Now(),
-		Actor:           actorNames[0],
+		Actor:           d.actorNames[0],
 		Action:          "CREATE",
-		ConfigID:        configID,
+		ConfigID:        d.configID,
 		Version:         cfg.Meta.Version,
 		Checksum:        cfg.Meta.CS,
 		Signature:       cfg.Meta.Signature,
 		Verified:        true,
-		ComplianceFlags: complianceChecker.Check(cfg),
+		ComplianceFlags: d.checker.Check(cfg),
 	}); err != nil {
 		log.Printf("Failed to record audit event: %v", err)
 	}
 
-	fmt.Printf("✓ %s created v%d (signed)\n", actorNames[0], cfg.Meta.Version)
+	fmt.Printf("✓ %s created v%d (signed)\n", d.actorNames[0], cfg.Meta.Version)
 
+	d.managers = []*viracochan.Manager{manager1}
+}
+
+// applyUpdates has the actors take turns updating the configuration.
+func (d *auditDemo) applyUpdates(ctx context.Context, storage viracochan.Storage, actors int) {
 	// Phase 2: Updates by different actors
 	fmt.Println("\n--- Phase 2: Multi-Actor Updates ---")
 
-	managers := []*viracochan.Manager{manager1}
-
-	// Create managers for other actors
-	for i := 1; i < *actors; i++ {
+	// Create d.managers for other actors
+	for i := 1; i < actors; i++ {
 		m, err := viracochan.NewManager(
 			storage,
-			viracochan.WithSigner(signers[i]),
+			viracochan.WithSigner(d.signers[i]),
 			viracochan.WithJournalPath(fmt.Sprintf("actor-%d.journal", i+1)),
 		)
 		if err != nil {
 			log.Fatal("Failed to create manager:", err)
 		}
-		managers = append(managers, m)
+		d.managers = append(d.managers, m)
 	}
 
 	// Simulate various updates
@@ -248,10 +296,10 @@ func main() {
 		{
 			actor: 1,
 			changes: map[string]interface{}{
-				"compliance": map[string]interface{}{
-					"gdpr":  true,
-					"hipaa": true,
-					"sox":   true,
+				keyCompliance: map[string]interface{}{
+					keyGDPR:  true,
+					keyHIPAA: true,
+					keySOX:   true,
 				},
 			},
 			description: "Enable HIPAA compliance",
@@ -259,10 +307,10 @@ func main() {
 		{
 			actor: 0,
 			changes: map[string]interface{}{
-				"security": map[string]interface{}{
-					"encryption":      "AES-256",
-					"mfa_required":    true,
-					"session_timeout": 1800,
+				keySecurity: map[string]interface{}{
+					keyEncryption:     encryptionAES256,
+					keyMFARequired:    true,
+					keySessionTimeout: 1800,
 					"ip_whitelist":    []string{"10.0.0.0/8", "192.168.0.0/16"},
 				},
 			},
@@ -282,7 +330,7 @@ func main() {
 		{
 			actor: 0,
 			changes: map[string]interface{}{
-				"version": "2.0.0",
+				keyVersion: "2.0.0",
 				"features": map[string]interface{}{
 					"api_v2":   true,
 					"webhooks": true,
@@ -294,10 +342,10 @@ func main() {
 		{
 			actor: 1,
 			changes: map[string]interface{}{
-				"security": map[string]interface{}{
-					"encryption":      "AES-256-GCM",
-					"mfa_required":    true,
-					"session_timeout": 1800,
+				keySecurity: map[string]interface{}{
+					keyEncryption:     "AES-256-GCM",
+					keyMFARequired:    true,
+					keySessionTimeout: 1800,
 					"password_policy": map[string]interface{}{
 						"min_length":      12,
 						"require_special": true,
@@ -310,14 +358,14 @@ func main() {
 	}
 
 	for _, update := range updates {
-		if update.actor >= len(managers) {
+		if update.actor >= len(d.managers) {
 			continue
 		}
 
 		// Get current config
-		current, err := managers[update.actor].GetLatest(ctx, configID)
+		current, err := d.managers[update.actor].GetLatest(ctx, d.configID)
 		if err != nil {
-			fmt.Printf("✗ %s failed to get latest: %v\n", actorNames[update.actor], err)
+			fmt.Printf("✗ %s failed to get latest: %v\n", d.actorNames[update.actor], err)
 			continue
 		}
 
@@ -329,64 +377,67 @@ func main() {
 		for k, v := range update.changes {
 			content[k] = v
 		}
-		content["last_modified_by"] = actorNames[update.actor]
+		content["last_modified_by"] = d.actorNames[update.actor]
 		content["last_modified_at"] = time.Now().UTC().Format(time.RFC3339)
 
 		// Update configuration
-		newCfg, err := managers[update.actor].Update(ctx, configID, content)
+		newCfg, err := d.managers[update.actor].Update(ctx, d.configID, content)
 		if err != nil {
-			fmt.Printf("✗ %s failed to update: %v\n", actorNames[update.actor], err)
+			fmt.Printf("✗ %s failed to update: %v\n", d.actorNames[update.actor], err)
 			continue
 		}
 
 		// Verify previous actor's signature
 		verified := false
-		for i, signer := range signers {
-			if err := managers[update.actor].Verify(current, signer.PublicKey()); err == nil {
+		for i, signer := range d.signers {
+			if err := d.managers[update.actor].Verify(current, signer.PublicKey()); err == nil {
 				verified = true
 				fmt.Printf("✓ %s: %s (v%d, verified sig from %s)\n",
-					actorNames[update.actor],
+					d.actorNames[update.actor],
 					update.description,
 					newCfg.Meta.Version,
-					actorNames[i])
+					d.actorNames[i])
 				break
 			}
 		}
 
 		if !verified {
 			fmt.Printf("⚠ %s: %s (v%d, signature not verified)\n",
-				actorNames[update.actor],
+				d.actorNames[update.actor],
 				update.description,
 				newCfg.Meta.Version)
 		}
 
 		// Record audit event
-		if err := auditLog.Record(AuditEvent{
+		if err := d.auditLog.Record(AuditEvent{
 			Timestamp:       time.Now(),
-			Actor:           actorNames[update.actor],
-			Action:          "UPDATE",
-			ConfigID:        configID,
+			Actor:           d.actorNames[update.actor],
+			Action:          actionUpdate,
+			ConfigID:        d.configID,
 			Version:         newCfg.Meta.Version,
 			Checksum:        newCfg.Meta.CS,
 			Changes:         update.changes,
 			Signature:       newCfg.Meta.Signature,
 			Verified:        verified,
-			ComplianceFlags: complianceChecker.Check(newCfg),
+			ComplianceFlags: d.checker.Check(newCfg),
 		}); err != nil {
 			log.Printf("Failed to record audit event: %v", err)
 		}
 
 		time.Sleep(100 * time.Millisecond) // Ensure different timestamps
 	}
+}
 
+// rollback has the first actor roll the configuration back.
+func (d *auditDemo) rollback(ctx context.Context) {
 	// Phase 3: Rollback operation
 	fmt.Println("\n--- Phase 3: Rollback Operation ---")
 
 	// Actor 0 performs rollback
 	rollbackVersion := uint64(3)
-	fmt.Printf("%s initiating rollback to v%d...\n", actorNames[0], rollbackVersion)
+	fmt.Printf("%s initiating rollback to v%d...\n", d.actorNames[0], rollbackVersion)
 
-	rolledBack, err := managers[0].Rollback(ctx, configID, rollbackVersion)
+	rolledBack, err := d.managers[0].Rollback(ctx, d.configID, rollbackVersion)
 	if err != nil {
 		fmt.Printf("✗ Rollback failed: %v\n", err)
 	} else {
@@ -394,25 +445,29 @@ func main() {
 			rollbackVersion, rolledBack.Meta.Version)
 
 		// Record rollback audit event
-		if err := auditLog.Record(AuditEvent{
+		if err := d.auditLog.Record(AuditEvent{
 			Timestamp:       time.Now(),
-			Actor:           actorNames[0],
+			Actor:           d.actorNames[0],
 			Action:          fmt.Sprintf("ROLLBACK_TO_V%d", rollbackVersion),
-			ConfigID:        configID,
+			ConfigID:        d.configID,
 			Version:         rolledBack.Meta.Version,
 			Checksum:        rolledBack.Meta.CS,
 			Signature:       rolledBack.Meta.Signature,
 			Verified:        true,
-			ComplianceFlags: complianceChecker.Check(rolledBack),
+			ComplianceFlags: d.checker.Check(rolledBack),
 		}); err != nil {
 			log.Printf("Failed to record audit event: %v", err)
 		}
 	}
+}
 
+// verifyChain validates every version and identifies who signed it. It returns
+// the full history.
+func (d *auditDemo) verifyChain(ctx context.Context) []*viracochan.Config {
 	// Phase 4: Chain verification
 	fmt.Println("\n--- Phase 4: Complete Chain Verification ---")
 
-	history, err := managers[0].GetHistory(ctx, configID)
+	history, err := d.managers[0].GetHistory(ctx, d.configID)
 	if err != nil {
 		log.Fatal("Failed to get history:", err)
 	}
@@ -439,10 +494,10 @@ func main() {
 		// Verify signature
 		signatureValid := false
 		var signerName string
-		for j, signer := range signers {
-			if err := managers[0].Verify(cfg, signer.PublicKey()); err == nil {
+		for j, signer := range d.signers {
+			if err := d.managers[0].Verify(cfg, signer.PublicKey()); err == nil {
 				signatureValid = true
-				signerName = actorNames[j]
+				signerName = d.actorNames[j]
 				break
 			}
 		}
@@ -454,27 +509,32 @@ func main() {
 		}
 
 		// Record verification audit
-		if err := auditLog.Record(AuditEvent{
+		if err := d.auditLog.Record(AuditEvent{
 			Timestamp:       time.Now(),
 			Actor:           "SYSTEM",
 			Action:          "VERIFY",
-			ConfigID:        configID,
+			ConfigID:        d.configID,
 			Version:         cfg.Meta.Version,
 			Checksum:        cfg.Meta.CS,
 			Signature:       cfg.Meta.Signature,
 			Verified:        signatureValid,
-			ComplianceFlags: complianceChecker.Check(cfg),
+			ComplianceFlags: d.checker.Check(cfg),
 		}); err != nil {
 			log.Printf("Failed to record audit event: %v", err)
 		}
 	}
 
+	return history
+}
+
+// analyzeCompliance reports how often each compliance rule passed.
+func (d *auditDemo) analyzeCompliance() {
 	// Phase 5: Compliance Report
 	fmt.Println("\n--- Phase 5: Compliance Analysis ---")
 
 	// Analyze compliance across versions
 	complianceStats := make(map[string]int)
-	for _, event := range auditLog.Events {
+	for _, event := range d.auditLog.Events {
 		for rule, passed := range event.ComplianceFlags {
 			if passed {
 				complianceStats[rule]++
@@ -490,11 +550,14 @@ func main() {
 	sort.Strings(rules)
 
 	for _, rule := range rules {
-		percentage := float64(complianceStats[rule]) / float64(len(auditLog.Events)) * 100
+		percentage := float64(complianceStats[rule]) / float64(len(d.auditLog.Events)) * 100
 		fmt.Printf("  %s: %d/%d (%.1f%%)\n",
-			rule, complianceStats[rule], len(auditLog.Events), percentage)
+			rule, complianceStats[rule], len(d.auditLog.Events), percentage)
 	}
+}
 
+// analyzeForensics looks for suspicious activity patterns in the audit log.
+func (d *auditDemo) analyzeForensics() {
 	// Phase 6: Forensic Analysis
 	fmt.Println("\n--- Phase 6: Forensic Analysis ---")
 
@@ -503,7 +566,7 @@ func main() {
 
 	// Group events by time window
 	timeWindows := make(map[string][]AuditEvent)
-	for _, event := range auditLog.Events {
+	for _, event := range d.auditLog.Events {
 		window := event.Timestamp.Format("15:04")
 		timeWindows[window] = append(timeWindows[window], event)
 	}
@@ -515,29 +578,33 @@ func main() {
 	}
 
 	// Check for rapid successive updates
-	for i := 1; i < len(auditLog.Events); i++ {
-		timeDiff := auditLog.Events[i].Timestamp.Sub(auditLog.Events[i-1].Timestamp)
-		if timeDiff < 1*time.Second && auditLog.Events[i].Action == "UPDATE" {
+	for i := 1; i < len(d.auditLog.Events); i++ {
+		timeDiff := d.auditLog.Events[i].Timestamp.Sub(d.auditLog.Events[i-1].Timestamp)
+		if timeDiff < 1*time.Second && d.auditLog.Events[i].Action == actionUpdate {
 			fmt.Printf("  ⚠ Rapid update detected: v%d to v%d in %v\n",
-				auditLog.Events[i-1].Version,
-				auditLog.Events[i].Version,
+				d.auditLog.Events[i-1].Version,
+				d.auditLog.Events[i].Version,
 				timeDiff)
 		}
 	}
+}
 
+// exportReport prints the audit report, saves the full audit log and prints
+// the compliance certificate.
+func (d *auditDemo) exportReport(history []*viracochan.Config) {
 	// Phase 7: Export Audit Report
 	fmt.Println("\n--- Phase 7: Audit Report Generation ---")
 
-	report := auditLog.GenerateReport()
+	report := d.auditLog.GenerateReport()
 	fmt.Println(report)
 
 	// Save detailed audit log
-	auditData, err := json.MarshalIndent(auditLog.Events, "", "  ")
+	auditData, err := json.MarshalIndent(d.auditLog.Events, "", "  ")
 	if err != nil {
 		log.Fatal("Failed to marshal audit log:", err)
 	}
 
-	auditFile := filepath.Join(*dataDir, "complete-audit.json")
+	auditFile := filepath.Join(d.dataDir, "complete-audit.json")
 	if err := os.WriteFile(auditFile, auditData, 0o600); err != nil {
 		log.Fatal("Failed to save audit log:", err)
 	}
@@ -549,15 +616,15 @@ func main() {
 	fmt.Printf("Organization: Demo Corp\n")
 	fmt.Printf("Audit Period: %s\n", time.Now().Format("2006-01-02"))
 	fmt.Printf("Total Configurations Audited: %d\n", len(history))
-	fmt.Printf("Total Audit Events: %d\n", len(auditLog.Events))
+	fmt.Printf("Total Audit Events: %d\n", len(d.auditLog.Events))
 
 	compliantCount := 0
-	for _, event := range auditLog.Events {
+	for _, event := range d.auditLog.Events {
 		if event.Verified && allCompliant(event.ComplianceFlags) {
 			compliantCount++
 		}
 	}
-	complianceRate := float64(compliantCount) / float64(len(auditLog.Events)) * 100
+	complianceRate := float64(compliantCount) / float64(len(d.auditLog.Events)) * 100
 
 	fmt.Printf("Compliance Rate: %.1f%%\n", complianceRate)
 	switch {

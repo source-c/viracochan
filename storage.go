@@ -2,13 +2,18 @@ package viracochan
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+
+	iofs "io/fs"
 )
 
 // Storage defines interface for filesystem-like operations
@@ -87,7 +92,9 @@ func NewFileStorage(root string, opts ...FileStorageOption) (*FileStorage, error
 	return fs, nil
 }
 
-func (fs *FileStorage) resolvePath(path string) (string, error) {
+// relPath validates path and returns it relative to the storage root ("." for
+// the root itself). A path that would leave the root is rejected.
+func (fs *FileStorage) relPath(path string) (string, error) {
 	fullPath := filepath.Clean(filepath.Join(fs.root, path))
 	rootPrefix := fs.root + string(os.PathSeparator)
 
@@ -95,35 +102,76 @@ func (fs *FileStorage) resolvePath(path string) (string, error) {
 		return "", fmt.Errorf("invalid path: potential directory traversal")
 	}
 
-	return fullPath, nil
+	rel, err := filepath.Rel(fs.root, fullPath)
+	if err != nil {
+		return "", fmt.Errorf("invalid path: %w", err)
+	}
+	return rel, nil
+}
+
+// rootDir returns the directory the storage lives in.
+func (fs *FileStorage) rootDir() string {
+	if fs.root == "" {
+		return string(os.PathSeparator)
+	}
+	return fs.root
+}
+
+// openRoot opens the storage directory as an os.Root. Every file operation
+// goes through it, so the operating system itself refuses to resolve a name to
+// anything outside the directory. This also covers symbolic links inside the
+// storage that point out of it, which checking the path as a string cannot
+// catch.
+//
+// The directory is opened by path for each operation and not held open, so the
+// storage keeps working if the directory is removed and created again. With
+// create set, a missing directory is created first.
+func (fs *FileStorage) openRoot(create bool) (*os.Root, error) {
+	if create {
+		if err := os.MkdirAll(fs.rootDir(), 0o750); err != nil {
+			return nil, err
+		}
+	}
+	return os.OpenRoot(fs.rootDir())
 }
 
 func (fs *FileStorage) Read(ctx context.Context, path string) ([]byte, error) {
 	fs.mu.RLock()
 	defer fs.mu.RUnlock()
 
-	fullPath, err := fs.resolvePath(path)
+	name, err := fs.relPath(path)
 	if err != nil {
 		return nil, err
 	}
 
-	return os.ReadFile(fullPath) // #nosec G304 - path is validated above
+	root, err := fs.openRoot(false)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+
+	return root.ReadFile(name)
 }
 
 func (fs *FileStorage) Write(ctx context.Context, path string, data []byte) error {
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
 
-	fullPath, err := fs.resolvePath(path)
+	name, err := fs.relPath(path)
 	if err != nil {
 		return err
 	}
 
-	dir := filepath.Dir(fullPath)
-	if err := os.MkdirAll(dir, 0o750); err != nil {
+	root, err := fs.openRoot(true)
+	if err != nil {
 		return err
 	}
-	return atomicWriteFile(fullPath, data, 0o600, fs.sync)
+	defer root.Close()
+
+	if err := root.MkdirAll(filepath.Dir(name), 0o750); err != nil {
+		return err
+	}
+	return atomicWriteFile(root, name, data, 0o600, fs.sync)
 }
 
 // Append adds data to the end of the file at path, creating it if needed. The
@@ -138,20 +186,26 @@ func (fs *FileStorage) Append(ctx context.Context, path string, data []byte) err
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
 
-	fullPath, err := fs.resolvePath(path)
+	name, err := fs.relPath(path)
 	if err != nil {
 		return err
 	}
 
-	dir := filepath.Dir(fullPath)
-	if err := os.MkdirAll(dir, 0o750); err != nil {
+	root, err := fs.openRoot(true)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+
+	dir := filepath.Dir(name)
+	if err := root.MkdirAll(dir, 0o750); err != nil {
 		return err
 	}
 
-	_, statErr := os.Stat(fullPath)
+	_, statErr := root.Stat(name)
 	created := os.IsNotExist(statErr)
 
-	f, err := os.OpenFile(fullPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600) // #nosec G304 - path is validated above
+	f, err := root.OpenFile(name, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 	if err != nil {
 		return err
 	}
@@ -167,24 +221,26 @@ func (fs *FileStorage) Append(ctx context.Context, path string, data []byte) err
 		return writeErr
 	}
 
-	return syncDir(dir)
+	return syncDir(root, dir)
 }
 
 // atomicWriteFile writes data to a temp file in the same directory and renames
-// it to the target path. On POSIX systems os.Rename is atomic within the same
-// filesystem, so readers never see a partially-written file.
+// it to name. On POSIX systems a rename is atomic within the same filesystem,
+// so readers never see a partially-written file. All names are relative to
+// root. If name is a symbolic link, the link itself is replaced; nothing is
+// written through it.
 //
 // With durable set, the temp file is synced before the rename, so the name
 // never points at data that is not on stable storage, and the directory is
 // synced afterwards (on platforms that support it, see syncDir) so the rename
 // itself survives a crash or power loss.
-func atomicWriteFile(path string, data []byte, perm os.FileMode, durable bool) error {
-	dir := filepath.Dir(path)
-	tmp, err := os.CreateTemp(dir, ".viracochan-*.tmp")
+func atomicWriteFile(root *os.Root, name string, data []byte, perm os.FileMode, durable bool) error {
+	dir := filepath.Dir(name)
+
+	tmp, tmpName, err := createTempFile(root, dir, perm)
 	if err != nil {
 		return err
 	}
-	tmpPath := tmp.Name()
 
 	_, writeErr := tmp.Write(data)
 	if writeErr == nil && durable {
@@ -194,37 +250,65 @@ func atomicWriteFile(path string, data []byte, perm os.FileMode, durable bool) e
 		writeErr = closeErr
 	}
 	if writeErr != nil {
-		os.Remove(tmpPath)
-		return writeErr
+		return errors.Join(writeErr, root.Remove(tmpName))
 	}
 
-	if err := os.Chmod(tmpPath, perm); err != nil {
-		os.Remove(tmpPath)
-		return err
-	}
-
-	if err := os.Rename(tmpPath, path); err != nil {
-		os.Remove(tmpPath)
-		return err
+	if err := root.Rename(tmpName, name); err != nil {
+		return errors.Join(err, root.Remove(tmpName))
 	}
 
 	if !durable {
 		return nil
 	}
-	return syncDir(dir)
+	return syncDir(root, dir)
+}
+
+// createTempFile creates a new, uniquely named file in dir (relative to root)
+// with the given permissions and returns it with its name.
+func createTempFile(root *os.Root, dir string, perm os.FileMode) (*os.File, string, error) {
+	const attempts = 16
+
+	var lastErr error
+	for i := 0; i < attempts; i++ {
+		var suffix [8]byte
+		if _, err := rand.Read(suffix[:]); err != nil {
+			return nil, "", err
+		}
+		name := filepath.Join(dir, ".viracochan-"+hex.EncodeToString(suffix[:])+".tmp")
+
+		f, err := root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
+		if err == nil {
+			return f, name, nil
+		}
+		if !os.IsExist(err) {
+			return nil, "", err
+		}
+		lastErr = err
+	}
+	return nil, "", lastErr
 }
 
 func (fs *FileStorage) List(ctx context.Context, prefix string) ([]string, error) {
 	fs.mu.RLock()
 	defer fs.mu.RUnlock()
 
-	searchPath, err := fs.resolvePath(prefix)
+	name, err := fs.relPath(prefix)
 	if err != nil {
 		return nil, err
 	}
-	// Non-existent prefix is not an error — return empty list. Callers that
-	// need to distinguish "never created" from "empty" should check separately.
-	if _, err := os.Stat(searchPath); os.IsNotExist(err) {
+
+	// A storage directory or prefix that does not exist is not an error —
+	// return an empty list. Callers that need to distinguish "never created"
+	// from "empty" should check separately.
+	root, err := fs.openRoot(false)
+	if os.IsNotExist(err) {
+		return nil, nil
+	} else if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+
+	if _, err := root.Stat(name); os.IsNotExist(err) {
 		return nil, nil
 	} else if err != nil {
 		return nil, err
@@ -232,16 +316,14 @@ func (fs *FileStorage) List(ctx context.Context, prefix string) ([]string, error
 
 	var paths []string
 
-	err = filepath.Walk(searchPath, func(path string, info os.FileInfo, err error) error {
+	// Paths inside an io/fs.FS are slash-separated and relative to the root,
+	// which is the form List returns once converted back to OS separators.
+	err = iofs.WalkDir(root.FS(), filepath.ToSlash(name), func(path string, entry iofs.DirEntry, err error) error {
 		if err != nil {
 			return nil
 		}
-		if !info.IsDir() {
-			rel, err := filepath.Rel(fs.root, path)
-			if err != nil {
-				return err
-			}
-			paths = append(paths, rel)
+		if !entry.IsDir() {
+			paths = append(paths, filepath.FromSlash(path))
 		}
 		return nil
 	})
@@ -253,24 +335,38 @@ func (fs *FileStorage) Delete(ctx context.Context, path string) error {
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
 
-	fullPath, err := fs.resolvePath(path)
+	name, err := fs.relPath(path)
 	if err != nil {
 		return err
 	}
 
-	return os.Remove(fullPath)
+	root, err := fs.openRoot(false)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+
+	return root.Remove(name)
 }
 
 func (fs *FileStorage) Exists(ctx context.Context, path string) (bool, error) {
 	fs.mu.RLock()
 	defer fs.mu.RUnlock()
 
-	fullPath, err := fs.resolvePath(path)
+	name, err := fs.relPath(path)
 	if err != nil {
 		return false, err
 	}
 
-	_, err = os.Stat(fullPath)
+	root, err := fs.openRoot(false)
+	if os.IsNotExist(err) {
+		return false, nil
+	} else if err != nil {
+		return false, err
+	}
+	defer root.Close()
+
+	_, err = root.Stat(name)
 	if os.IsNotExist(err) {
 		return false, nil
 	}

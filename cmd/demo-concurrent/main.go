@@ -4,11 +4,12 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"log"
-	"math/rand"
+	"math/big"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -94,8 +95,7 @@ func (cr *ConflictResolver) Resolve(w1, w2 *Worker, cfg1, cfg2 *viracochan.Confi
 	case "manual":
 		// In real system, this would prompt user
 		// For demo, randomly pick one
-		// #nosec G404 - weak RNG is fine for demo conflict resolution
-		if rand.Intn(2) == 0 {
+		if randomInt(2) == 0 {
 			winner = cfg1
 			resolution = fmt.Sprintf("%s selected (manual)", w1.Name)
 		} else {
@@ -529,11 +529,9 @@ func performUpdate(ctx context.Context, w *Worker, configID string, conflictChan
 		"pid":          os.Getpid(),
 	}
 
-	// Add some random data to increase chance of conflicts
-	// #nosec G404 - weak RNG is fine for demo data generation
-	if rand.Float32() < 0.3 {
-		// #nosec G404 - weak RNG is fine for demo data generation
-		content["random"] = rand.Intn(100)
+	// Add some random data (30% of the time) to increase chance of conflicts
+	if randomInt(10) < 3 {
+		content["random"] = randomInt(100)
 	}
 
 	// Update timestamp
@@ -551,4 +549,14 @@ func performUpdate(ctx context.Context, w *Worker, configID string, conflictChan
 	}
 
 	return nil
+}
+
+// randomInt returns a uniformly distributed integer in [0, n), drawn from the
+// operating system's cryptographically secure random source. n must be positive.
+func randomInt(n int) int {
+	v, err := rand.Int(rand.Reader, big.NewInt(int64(n)))
+	if err != nil {
+		log.Fatal("Failed to read random number:", err)
+	}
+	return int(v.Int64())
 }

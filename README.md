@@ -115,6 +115,24 @@ storage := viracochan.NewMemoryStorage()
 storage, err := viracochan.NewFileStorage("/var/lib/myapp/configs")
 ```
 
+Writes are atomic (temp file plus rename), and the journal is appended in
+place. Whether writes are also flushed to stable storage (fsync) before they
+return is controlled by `WithSync`:
+
+```go
+// Durable: a completed write survives a crash or power loss
+storage, err := viracochan.NewFileStorage(dir, viracochan.WithSync(true))
+
+// Fast: recent writes can be lost if the machine goes down
+storage, err = viracochan.NewFileStorage(dir, viracochan.WithSync(false))
+```
+
+The default is **on for Linux and FreeBSD and off on every other platform**
+(set at build time). Syncing costs one or more device flushes per write, and
+on macOS each one is a full flush to the physical disk. Pass `WithSync`
+explicitly when the choice matters; `storage.SyncEnabled()` reports what is
+in effect.
+
 ### Custom Storage
 
 Implement the `Storage` interface:

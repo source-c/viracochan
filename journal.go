@@ -1,7 +1,7 @@
 package viracochan
 
 import (
-	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -29,6 +29,10 @@ type Journal struct {
 	storage Storage
 	path    string
 	mu      sync.Mutex
+
+	// tailChecked records that the end of the journal file has been checked
+	// (and repaired if needed) since this instance started appending.
+	tailChecked bool
 }
 
 // NewJournal creates new journal instance
@@ -43,7 +47,11 @@ func isMissingJournalError(err error) bool {
 	return errors.Is(err, io.EOF) || errors.Is(err, os.ErrNotExist) || os.IsNotExist(err)
 }
 
-// Append adds entry to journal
+// Append adds entry to journal.
+//
+// When the storage implements Appender, only the new entry is written, so the
+// cost does not grow with the journal. Otherwise the journal is read and
+// written back in full.
 func (j *Journal) Append(ctx context.Context, entry *JournalEntry) error {
 	j.mu.Lock()
 	defer j.mu.Unlock()
@@ -52,16 +60,113 @@ func (j *Journal) Append(ctx context.Context, entry *JournalEntry) error {
 	if err != nil {
 		return err
 	}
+	data = append(data, '\n')
 
-	existing, _ := j.storage.Read(ctx, j.path)
-	if len(existing) > 0 && !strings.HasSuffix(string(existing), "\n") {
-		existing = append(existing, '\n')
+	appender, ok := j.storage.(Appender)
+	if !ok {
+		return j.appendByRewrite(ctx, data)
 	}
 
-	newData := append(existing, data...) //nolint:gocritic // appendAssign is intended here
-	newData = append(newData, '\n')
+	if !j.tailChecked {
+		if err := j.repairTail(ctx, appender); err != nil {
+			return err
+		}
+		j.tailChecked = true
+	}
+
+	return appender.Append(ctx, j.path, data)
+}
+
+// appendByRewrite appends to storages that cannot append in place.
+func (j *Journal) appendByRewrite(ctx context.Context, line []byte) error {
+	existing, err := j.storage.Read(ctx, j.path)
+	if err != nil && !isMissingJournalError(err) {
+		// Writing now would replace the journal with this one entry.
+		return err
+	}
+
+	existing = cleanJournalTail(existing)
+
+	newData := make([]byte, 0, len(existing)+len(line))
+	newData = append(newData, existing...)
+	newData = append(newData, line...)
 
 	return j.storage.Write(ctx, j.path, newData)
+}
+
+// repairTail makes sure the journal ends on an entry boundary before the first
+// in-place append. An append interrupted by a crash can leave an unterminated
+// fragment at the end; appending after it would fuse the fragment and the new
+// entry into one corrupt line.
+//
+// Removing a fragment rewrites the file, which is not safe against another
+// process appending at that same moment. It only happens once, after a crash.
+func (j *Journal) repairTail(ctx context.Context, appender Appender) error {
+	existing, err := j.storage.Read(ctx, j.path)
+	if err != nil {
+		if isMissingJournalError(err) {
+			return nil
+		}
+		return err
+	}
+
+	cleaned := cleanJournalTail(existing)
+	switch {
+	case len(cleaned) == len(existing):
+		return nil
+	case len(cleaned) > len(existing):
+		// A complete final entry that only lacked its newline.
+		return appender.Append(ctx, j.path, cleaned[len(existing):])
+	default:
+		return j.storage.Write(ctx, j.path, cleaned)
+	}
+}
+
+// cleanJournalTail returns data ending on an entry boundary: a complete final
+// entry gets its missing newline, and a torn (unparsable) final fragment is
+// dropped. Data that already ends in a newline is returned unchanged.
+func cleanJournalTail(data []byte) []byte {
+	if len(data) == 0 || data[len(data)-1] == '\n' {
+		return data
+	}
+
+	start := bytes.LastIndexByte(data, '\n') + 1
+	var entry JournalEntry
+	if json.Unmarshal(data[start:], &entry) != nil {
+		return data[:start]
+	}
+
+	cleaned := make([]byte, 0, len(data)+1)
+	cleaned = append(cleaned, data...)
+	return append(cleaned, '\n')
+}
+
+// parseJournal decodes newline-delimited journal entries. An unterminated,
+// unparsable final line is the remains of an interrupted append and is
+// skipped; any other unparsable line is an error.
+func parseJournal(data []byte) ([]*JournalEntry, error) {
+	var entries []*JournalEntry
+
+	for len(data) > 0 {
+		line, rest, terminated := bytes.Cut(data, []byte{'\n'})
+		data = rest
+
+		line = bytes.TrimSuffix(line, []byte{'\r'})
+		if len(line) == 0 {
+			continue
+		}
+
+		var entry JournalEntry
+		if err := json.Unmarshal(line, &entry); err != nil {
+			if !terminated {
+				break
+			}
+			return nil, fmt.Errorf("invalid journal entry: %w", err)
+		}
+		entries = append(entries, &entry)
+	}
+
+	return entries, nil
 }
 
 // ReadAll reads all journal entries
@@ -77,22 +182,7 @@ func (j *Journal) ReadAll(ctx context.Context) ([]*JournalEntry, error) {
 		return nil, err
 	}
 
-	var entries []*JournalEntry
-	scanner := bufio.NewScanner(strings.NewReader(string(data)))
-	for scanner.Scan() {
-		line := scanner.Text()
-		if line == "" {
-			continue
-		}
-
-		var entry JournalEntry
-		if err := json.Unmarshal([]byte(line), &entry); err != nil {
-			return nil, fmt.Errorf("invalid journal entry: %w", err)
-		}
-		entries = append(entries, &entry)
-	}
-
-	return entries, scanner.Err()
+	return parseJournal(data)
 }
 
 // Resequence rebuilds ordered chain from scattered journal entries
@@ -217,22 +307,8 @@ func (j *Journal) Compact(ctx context.Context) error {
 		return err
 	}
 
-	var entries []*JournalEntry
-	scanner := bufio.NewScanner(strings.NewReader(string(data)))
-	for scanner.Scan() {
-		line := scanner.Text()
-		if line == "" {
-			continue
-		}
-
-		var entry JournalEntry
-		if err := json.Unmarshal([]byte(line), &entry); err != nil {
-			return fmt.Errorf("invalid journal entry: %w", err)
-		}
-		entries = append(entries, &entry)
-	}
-
-	if err := scanner.Err(); err != nil {
+	entries, err := parseJournal(data)
+	if err != nil {
 		return err
 	}
 
@@ -333,31 +409,40 @@ func NewJournalReader(storage Storage, path string) *JournalReader {
 	}
 }
 
-// Next reads next journal entry
+// Next reads next journal entry. It returns io.EOF when no further complete
+// entry is available; an entry still being written is not consumed, so a later
+// call returns it once it is complete.
 func (jr *JournalReader) Next(ctx context.Context) (*JournalEntry, error) {
 	data, err := jr.storage.Read(ctx, jr.path)
 	if err != nil {
 		return nil, err
 	}
 
-	if jr.offset >= int64(len(data)) {
-		return nil, io.EOF
+	for jr.offset < int64(len(data)) {
+		rest := data[jr.offset:]
+		line, after, terminated := bytes.Cut(rest, []byte{'\n'})
+		consumed := int64(len(rest) - len(after))
+
+		line = bytes.TrimSuffix(line, []byte{'\r'})
+		if len(line) == 0 {
+			jr.offset += consumed
+			continue
+		}
+
+		var entry JournalEntry
+		if err := json.Unmarshal(line, &entry); err != nil {
+			if !terminated {
+				return nil, io.EOF
+			}
+			jr.offset += consumed
+			return nil, err
+		}
+
+		jr.offset += consumed
+		return &entry, nil
 	}
 
-	scanner := bufio.NewScanner(strings.NewReader(string(data[jr.offset:])))
-	if !scanner.Scan() {
-		return nil, io.EOF
-	}
-
-	line := scanner.Text()
-	jr.offset += int64(len(line) + 1)
-
-	var entry JournalEntry
-	if err := json.Unmarshal([]byte(line), &entry); err != nil {
-		return nil, err
-	}
-
-	return &entry, nil
+	return nil, io.EOF
 }
 
 // Reset resets reader to beginning

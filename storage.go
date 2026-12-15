@@ -20,14 +20,56 @@ type Storage interface {
 	Exists(ctx context.Context, path string) (bool, error)
 }
 
+// Appender is an optional interface a Storage can implement to add data to the
+// end of a file without reading or rewriting what is already there. The file
+// is created if it does not exist.
+//
+// The journal uses it when available, so that recording a change costs the
+// size of the new entry rather than the size of the whole journal. Storages
+// that cannot append (for example ones that encrypt whole files) simply do not
+// implement it, and the journal falls back to read-modify-write.
+type Appender interface {
+	Append(ctx context.Context, path string, data []byte) error
+}
+
+// fsync flushes a file (or directory) to stable storage. It is a variable so
+// tests can observe and fail it.
+var fsync = func(f *os.File) error { return f.Sync() }
+
 // FileStorage implements Storage using local filesystem
 type FileStorage struct {
 	root string
+	sync bool // flush writes to stable storage; see WithSync
 	mu   sync.RWMutex
 }
 
+// FileStorageOption configures a FileStorage.
+type FileStorageOption func(*FileStorage)
+
+// WithSync sets whether writes are flushed to stable storage (fsync) before
+// they are reported as done.
+//
+// With syncing on, a completed Write or Append survives a crash or power loss,
+// at the cost of one or more device flushes per write. With syncing off,
+// writes are still atomic (readers never see a partial file) and survive a
+// crash of the process, but the most recent ones can be lost if the machine
+// itself goes down.
+//
+// The default depends on the platform: on for Linux and FreeBSD, off
+// everywhere else. Pass WithSync explicitly when the choice matters.
+func WithSync(enabled bool) FileStorageOption {
+	return func(fs *FileStorage) {
+		fs.sync = enabled
+	}
+}
+
+// SyncEnabled reports whether this storage flushes writes to stable storage.
+func (fs *FileStorage) SyncEnabled() bool {
+	return fs.sync
+}
+
 // NewFileStorage creates new filesystem storage
-func NewFileStorage(root string) (*FileStorage, error) {
+func NewFileStorage(root string, opts ...FileStorageOption) (*FileStorage, error) {
 	abs, err := filepath.Abs(root)
 	if err != nil {
 		return nil, err
@@ -35,7 +77,14 @@ func NewFileStorage(root string) (*FileStorage, error) {
 	if err := os.MkdirAll(abs, 0o750); err != nil {
 		return nil, err
 	}
-	return &FileStorage{root: strings.TrimRight(abs, string(os.PathSeparator))}, nil
+	fs := &FileStorage{
+		root: strings.TrimRight(abs, string(os.PathSeparator)),
+		sync: defaultFileSync,
+	}
+	for _, opt := range opts {
+		opt(fs)
+	}
+	return fs, nil
 }
 
 func (fs *FileStorage) resolvePath(path string) (string, error) {
@@ -74,13 +123,62 @@ func (fs *FileStorage) Write(ctx context.Context, path string, data []byte) erro
 	if err := os.MkdirAll(dir, 0o750); err != nil {
 		return err
 	}
-	return atomicWriteFile(fullPath, data, 0o600)
+	return atomicWriteFile(fullPath, data, 0o600, fs.sync)
+}
+
+// Append adds data to the end of the file at path, creating it if needed. The
+// data is written with a single write to a file opened with O_APPEND, so
+// concurrent appenders (including other processes) do not overwrite each other.
+//
+// With syncing enabled (see WithSync) the data is synced to stable storage
+// before Append returns, so a reported append survives a crash or power loss.
+// When the file is newly created its directory entry is synced too, on
+// platforms that support it (see syncDir).
+func (fs *FileStorage) Append(ctx context.Context, path string, data []byte) error {
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+
+	fullPath, err := fs.resolvePath(path)
+	if err != nil {
+		return err
+	}
+
+	dir := filepath.Dir(fullPath)
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		return err
+	}
+
+	_, statErr := os.Stat(fullPath)
+	created := os.IsNotExist(statErr)
+
+	f, err := os.OpenFile(fullPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600) // #nosec G304 - path is validated above
+	if err != nil {
+		return err
+	}
+
+	_, writeErr := f.Write(data)
+	if writeErr == nil && fs.sync {
+		writeErr = fsync(f)
+	}
+	if closeErr := f.Close(); writeErr == nil {
+		writeErr = closeErr
+	}
+	if writeErr != nil || !created || !fs.sync {
+		return writeErr
+	}
+
+	return syncDir(dir)
 }
 
 // atomicWriteFile writes data to a temp file in the same directory and renames
 // it to the target path. On POSIX systems os.Rename is atomic within the same
 // filesystem, so readers never see a partially-written file.
-func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
+//
+// With durable set, the temp file is synced before the rename, so the name
+// never points at data that is not on stable storage, and the directory is
+// synced afterwards (on platforms that support it, see syncDir) so the rename
+// itself survives a crash or power loss.
+func atomicWriteFile(path string, data []byte, perm os.FileMode, durable bool) error {
 	dir := filepath.Dir(path)
 	tmp, err := os.CreateTemp(dir, ".viracochan-*.tmp")
 	if err != nil {
@@ -89,6 +187,9 @@ func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
 	tmpPath := tmp.Name()
 
 	_, writeErr := tmp.Write(data)
+	if writeErr == nil && durable {
+		writeErr = fsync(tmp)
+	}
 	if closeErr := tmp.Close(); writeErr == nil {
 		writeErr = closeErr
 	}
@@ -102,7 +203,15 @@ func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
 		return err
 	}
 
-	return os.Rename(tmpPath, path)
+	if err := os.Rename(tmpPath, path); err != nil {
+		os.Remove(tmpPath)
+		return err
+	}
+
+	if !durable {
+		return nil
+	}
+	return syncDir(dir)
 }
 
 func (fs *FileStorage) List(ctx context.Context, prefix string) ([]string, error) {
@@ -197,6 +306,20 @@ func (ms *MemoryStorage) Write(ctx context.Context, path string, data []byte) er
 	defer ms.mu.Unlock()
 
 	ms.data[path] = append([]byte(nil), data...)
+	return nil
+}
+
+// Append adds data to the end of the entry at path, creating it if needed.
+func (ms *MemoryStorage) Append(ctx context.Context, path string, data []byte) error {
+	ms.mu.Lock()
+	defer ms.mu.Unlock()
+
+	// Build a fresh slice: Read hands out copies, but never alias the caller's data.
+	existing := ms.data[path]
+	combined := make([]byte, 0, len(existing)+len(data))
+	combined = append(combined, existing...)
+	combined = append(combined, data...)
+	ms.data[path] = combined
 	return nil
 }
 

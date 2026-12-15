@@ -23,6 +23,8 @@ type Manager struct {
 
 	verifySignatures bool
 	trustedKeys      []string
+
+	csAlg string // checksum algorithm for new versions; empty keeps each chain's own
 }
 
 // NewManager creates new configuration manager
@@ -78,13 +80,30 @@ func WithSignatureVerification(publicKeys ...string) ManagerOption {
 	}
 }
 
+// WithChecksumAlgorithm sets the checksum algorithm (ChecksumSHA256,
+// ChecksumSHA384 or ChecksumSHA512) for every version this manager writes.
+// An existing chain switches to it from its next version on; earlier versions
+// keep validating under the algorithm they were written with.
+//
+// Without this option new chains use SHA-256 and existing chains keep their
+// own algorithm.
+func WithChecksumAlgorithm(alg string) ManagerOption {
+	return func(m *Manager) error {
+		if _, err := checksumDigest(alg, nil); err != nil {
+			return err
+		}
+		m.csAlg = alg
+		return nil
+	}
+}
+
 // checkSignature enforces the signature policy set by
 // WithSignatureVerification. It is a no-op when verification is disabled.
 func (m *Manager) checkSignature(cfg *Config) error {
 	if !m.verifySignatures {
 		return nil
 	}
-	if cfg.Meta.Signature == "" {
+	if !cfg.Meta.Signed() {
 		return fmt.Errorf("%w: config version %d is unsigned", ErrSignatureRequired, cfg.Meta.Version)
 	}
 
@@ -144,6 +163,7 @@ func (m *Manager) Create(ctx context.Context, id string, content interface{}) (*
 	cfg := &Config{
 		Meta: Meta{
 			Version: 0,
+			CSAlg:   m.csAlg,
 		},
 		Content: json.RawMessage(data),
 	}
@@ -198,6 +218,9 @@ func (m *Manager) Update(ctx context.Context, id string, content interface{}) (*
 	newCfg := &Config{
 		Meta:    current.Meta,
 		Content: json.RawMessage(data),
+	}
+	if m.csAlg != "" {
+		newCfg.Meta.CSAlg = m.csAlg
 	}
 
 	if err := newCfg.UpdateMeta(); err != nil {
@@ -530,6 +553,9 @@ func (m *Manager) Rollback(ctx context.Context, id string, version uint64) (*Con
 	newCfg := &Config{
 		Meta:    latestCfg.Meta,
 		Content: targetCfg.Content,
+	}
+	if m.csAlg != "" {
+		newCfg.Meta.CSAlg = m.csAlg
 	}
 
 	if err := newCfg.UpdateMeta(); err != nil {

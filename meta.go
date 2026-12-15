@@ -3,6 +3,7 @@ package viracochan
 import (
 	"bytes"
 	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -19,18 +20,70 @@ var (
 	ErrInvalidChain     = errors.New("invalid chain")
 	ErrVersionConflict  = errors.New("version conflict")
 	ErrAlreadyExists    = errors.New("configuration already exists")
+
+	// ErrUnsupportedChecksumAlgorithm is returned when a config's cs_alg
+	// field names an algorithm this version does not implement.
+	ErrUnsupportedChecksumAlgorithm = errors.New("unsupported checksum algorithm")
+)
+
+// Checksum algorithm identifiers for Meta.CSAlg. An empty CSAlg means SHA-256,
+// which is how every config written before the field existed is read.
+const (
+	ChecksumSHA256 = "sha256"
+	ChecksumSHA384 = "sha384"
+	ChecksumSHA512 = "sha512"
 )
 
 var jsonNumberType = reflect.TypeOf(json.Number(""))
 
 // Meta holds versioning and integrity metadata for configurations
 type Meta struct {
-	Version   uint64    `json:"v"`
-	Time      time.Time `json:"t"`
-	PrevCS    string    `json:"prev_cs,omitempty"`
-	CS        string    `json:"cs"`
-	Signature string    `json:"sig,omitempty"`
-	SigAlg    string    `json:"sig_alg,omitempty"`
+	Version uint64    `json:"v"`
+	Time    time.Time `json:"t"`
+	PrevCS  string    `json:"prev_cs,omitempty"`
+	CS      string    `json:"cs"`
+
+	// CSAlg names the hash behind CS. Empty means SHA-256. It is covered by
+	// the checksum, so it cannot be changed without invalidating CS.
+	CSAlg string `json:"cs_alg,omitempty"`
+
+	// Signature and SigAlg hold the single Schnorr signature written by
+	// Schnorr-only signers (SignatureAlgorithmV2).
+	Signature string `json:"sig,omitempty"`
+	SigAlg    string `json:"sig_alg,omitempty"`
+
+	// Signatures holds any number of additional signatures, each tagged with
+	// its algorithm. Post-quantum and hybrid signers write here.
+	Signatures []ConfigSignature `json:"sigs,omitempty"`
+}
+
+// ConfigSignature is one algorithm-tagged signature over a config.
+type ConfigSignature struct {
+	Alg   string `json:"alg"`           // algorithm identifier, e.g. SignatureAlgorithmMLDSA65
+	KeyID string `json:"kid,omitempty"` // short fingerprint of the signing public key (informational)
+	Sig   string `json:"sig"`           // unpadded base64url signature bytes
+}
+
+// Signed reports whether the metadata carries any signature at all.
+func (m *Meta) Signed() bool {
+	return m.Signature != "" || len(m.Signatures) > 0
+}
+
+// checksumDigest hashes data with the named checksum algorithm.
+func checksumDigest(alg string, data []byte) ([]byte, error) {
+	switch alg {
+	case "", ChecksumSHA256:
+		sum := sha256.Sum256(data)
+		return sum[:], nil
+	case ChecksumSHA384:
+		sum := sha512.Sum384(data)
+		return sum[:], nil
+	case ChecksumSHA512:
+		sum := sha512.Sum512(data)
+		return sum[:], nil
+	default:
+		return nil, fmt.Errorf("%w: %q", ErrUnsupportedChecksumAlgorithm, alg)
+	}
 }
 
 // Config represents a configuration with metadata and arbitrary content
@@ -39,12 +92,14 @@ type Config struct {
 	Content json.RawMessage `json:"content"`
 }
 
-// computeChecksum computes SHA-256 hex checksum over canonical JSON
+// computeChecksum computes the hex checksum over canonical JSON, using the
+// hash named by Meta.CSAlg (SHA-256 when empty).
 func computeChecksum(c *Config) (string, error) {
 	tmp := *c
 	tmp.Meta.CS = ""
 	tmp.Meta.Signature = ""
 	tmp.Meta.SigAlg = ""
+	tmp.Meta.Signatures = nil
 
 	canonical, err := canonicalJSON(&tmp)
 	if err != nil {
@@ -57,8 +112,11 @@ func computeChecksum(c *Config) (string, error) {
 	buf = append(buf, canonical...)
 	buf = append(buf, []byte(ts)...)
 
-	sum := sha256.Sum256(buf)
-	return hex.EncodeToString(sum[:]), nil
+	sum, err := checksumDigest(tmp.Meta.CSAlg, buf)
+	if err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(sum), nil
 }
 
 // Validate recomputes checksum and verifies integrity
@@ -104,6 +162,7 @@ func (c *Config) UpdateMeta() error {
 	c.Meta.CS = ""
 	c.Meta.Signature = ""
 	c.Meta.SigAlg = ""
+	c.Meta.Signatures = nil
 
 	cs, err := computeChecksum(c)
 	if err != nil {
@@ -158,6 +217,19 @@ func decodeCanonicalJSON(data []byte) (interface{}, error) {
 	}
 
 	return canonicalizeNumbers(v)
+}
+
+// canonicalContent returns the canonical JSON encoding of raw content: sorted
+// keys, no insignificant whitespace, numbers normalized as for the checksum.
+func canonicalContent(raw json.RawMessage) ([]byte, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	v, err := decodeCanonicalJSON(raw)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(v)
 }
 
 func canonicalizeNumbers(v interface{}) (interface{}, error) {

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -29,6 +30,12 @@ type SignatureMigrationReport struct {
 	JournalEntriesUnsigned    int // Journal entries with no signature.
 }
 
+// errLegacyMigrationSigner is returned when legacy migration is attempted with
+// a post-quantum or hybrid signer. Migration rewrites the single v2 signature
+// field, which only a Schnorr-only signer writes.
+var errLegacyMigrationSigner = errors.New(
+	"legacy signature migration requires a Schnorr-only signer; migrate first, then use CounterSign to add post-quantum signatures")
+
 // MigrateLegacyConfig upgrades a legacy v0.1.x signature to the v0.2.0 native
 // signature format after validating the config's checksum-backed integrity.
 //
@@ -42,6 +49,9 @@ func MigrateLegacyConfig(cfg *Config, signer *Signer) error {
 	}
 	if signer == nil {
 		return errors.New("signer is nil")
+	}
+	if !signer.schnorrOnly() {
+		return errLegacyMigrationSigner
 	}
 	if cfg.Meta.Signature == "" {
 		return nil
@@ -66,30 +76,15 @@ func (m *Manager) MigrateLegacySignatures(ctx context.Context, opts SignatureMig
 	if m.signer == nil {
 		return nil, errors.New("no signer configured")
 	}
+	if !m.signer.schnorrOnly() {
+		return nil, errLegacyMigrationSigner
+	}
 
 	report := &SignatureMigrationReport{}
 	migratedByCS := make(map[string]Meta)
 
-	paths, err := m.storage.List(ctx, m.configStore.prefix)
+	configFiles, err := m.loadValidatedConfigFiles(ctx)
 	if err != nil {
-		return nil, err
-	}
-	sort.Strings(paths)
-
-	configFiles := make([]migrationConfigFile, 0, len(paths))
-	for _, path := range paths {
-		if filepath.Ext(path) != ".json" {
-			continue
-		}
-
-		configFile, err := loadMigrationConfigFile(ctx, m.storage, m.configStore.prefix, path)
-		if err != nil {
-			return nil, fmt.Errorf("load config %s: %w", path, err)
-		}
-		configFiles = append(configFiles, configFile)
-	}
-
-	if err := validateMigrationConfigChains(configFiles); err != nil {
 		return nil, err
 	}
 
@@ -159,6 +154,36 @@ func (m *Manager) MigrateLegacySignatures(ctx context.Context, opts SignatureMig
 	}
 
 	return report, nil
+}
+
+// loadValidatedConfigFiles loads every stored config version and validates
+// each chain's checksums and links, so that callers only ever re-sign intact
+// history.
+func (m *Manager) loadValidatedConfigFiles(ctx context.Context) ([]migrationConfigFile, error) {
+	paths, err := m.storage.List(ctx, m.configStore.prefix)
+	if err != nil {
+		return nil, err
+	}
+	sort.Strings(paths)
+
+	configFiles := make([]migrationConfigFile, 0, len(paths))
+	for _, path := range paths {
+		if filepath.Ext(path) != ".json" {
+			continue
+		}
+
+		configFile, err := loadMigrationConfigFile(ctx, m.storage, m.configStore.prefix, path)
+		if err != nil {
+			return nil, fmt.Errorf("load config %s: %w", path, err)
+		}
+		configFiles = append(configFiles, configFile)
+	}
+
+	if err := validateMigrationConfigChains(configFiles); err != nil {
+		return nil, err
+	}
+
+	return configFiles, nil
 }
 
 type migrationStatus int
@@ -343,6 +368,7 @@ func cloneConfig(cfg *Config) *Config {
 	if cfg.Content != nil {
 		clone.Content = bytes.Clone(cfg.Content)
 	}
+	clone.Meta.Signatures = slices.Clone(cfg.Meta.Signatures)
 
 	return &clone
 }

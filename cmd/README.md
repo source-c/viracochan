@@ -136,6 +136,24 @@ Re-sign checksum-valid `v0.1.x` configs with the native `v0.2.0` signature forma
 - `-journal`: Journal path relative to the storage root (default: `journal.jsonl`)
 - `-dry-run`: Report changes without writing them
 
+---
+
+### 9. `countersign` - Post-Quantum Counter-Signing
+Add ML-DSA-65 signatures to every stored config version and journal entry, keeping the existing signatures. Run it while the existing Schnorr signatures can still be trusted.
+
+**Run:** `VIRACOCHAN_MLDSA_SEED=<hex-seed> VIRACOCHAN_SCHNORR_KEY=<hex-key> go run ./cmd/countersign -dir <storage-root>`
+
+**Environment:**
+- `VIRACOCHAN_MLDSA_SEED`: Hex-encoded 32-byte ML-DSA seed (required; generate once with `openssl rand -hex 32`)
+- `VIRACOCHAN_SCHNORR_KEY`: Hex secp256k1 private key (optional; makes the signer hybrid and trusts existing signatures made with it)
+
+**Flags:**
+- `-dir`: Storage root directory
+- `-journal`: Journal path relative to the storage root (default: `journal.jsonl`)
+- `-existing-keys`: Comma-separated public keys whose existing signatures are trusted
+- `-allow-unsigned`: Also counter-sign configs that carry no signature
+- `-dry-run`: Report changes without writing them
+
 ## Running All Demos
 
 To run all demos in sequence:

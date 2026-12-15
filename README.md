@@ -9,7 +9,7 @@ A Go library for versioned configuration management with cryptographic integrity
 - **Chain Validation**: Each version links to its predecessor via checksums
 - **Journaling**: All changes are recorded in an append-only journal
 - **State Reconstruction**: Rebuild state from scattered data sources
-- **Optional Signing**: Native secp256k1 Schnorr signatures for authenticity
+- **Optional Signing**: secp256k1 Schnorr, post-quantum ML-DSA-65, or both (hybrid)
 - **Storage Abstraction**: Works with any filesystem-like storage backend
 - **Deterministic Checksums**: Canonical JSON ensures reproducible checksums
 
@@ -71,8 +71,11 @@ type Meta struct {
     Time      time.Time `json:"t"`                 // UTC timestamp
     PrevCS    string    `json:"prev_cs,omitempty"` // Previous version's checksum
     CS        string    `json:"cs"`                // Current checksum
-    Signature string    `json:"sig,omitempty"`     // Optional cryptographic signature
-    SigAlg    string    `json:"sig_alg,omitempty"` // Signature algorithm identifier
+    CSAlg     string    `json:"cs_alg,omitempty"`  // Checksum algorithm; empty means SHA-256
+    Signature string    `json:"sig,omitempty"`     // Schnorr-only signature (v2 format)
+    SigAlg    string    `json:"sig_alg,omitempty"` // Algorithm of that signature
+
+    Signatures []ConfigSignature `json:"sigs,omitempty"` // Further algorithm-tagged signatures
 }
 ```
 
@@ -179,6 +182,92 @@ Unsigned configs then fail with `ErrSignatureRequired` on `Get`, `GetLatest`,
 
 If a config's `SigAlg` contains an unrecognised value, verification returns
 `ErrUnsupportedSignatureAlgorithm`.
+
+### Post-quantum signatures
+
+Schnorr signatures can be forged by a sufficiently large quantum computer.
+Viracochan can sign with ML-DSA-65 (FIPS 204, from Go's `crypto/mldsa`,
+which requires Go 1.27) instead of, or alongside, Schnorr:
+
+```go
+// Hybrid: every config gets a Schnorr and an ML-DSA-65 signature
+signer, err := viracochan.NewHybridSigner()
+signer, err = viracochan.NewHybridSignerFromKeys(schnorrPrivateKeyHex, mldsaSeedHex)
+
+// ML-DSA-65 only
+signer, err = viracochan.NewMLDSASigner()
+signer, err = viracochan.NewMLDSASignerFromSeed(mldsaSeedHex) // 32-byte seed, hex
+
+manager, err := viracochan.NewManager(
+    storage,
+    viracochan.WithSigner(signer),
+    viracochan.WithSignatureVerification(), // enforce the signer's own key
+)
+```
+
+| Signer | Writes | `PublicKey()` |
+|---|---|---|
+| `NewSigner` (Schnorr only) | `sig` / `sig_alg` = `vc-schnorr-secp256k1-v2`, unchanged | hex key |
+| `NewMLDSASigner` | one `sigs` entry, `vc-mldsa65-v3` | `mldsa65:<base64url>` |
+| `NewHybridSigner` | two `sigs` entries, `vc-schnorr-secp256k1-v3` and `vc-mldsa65-v3` | `<hex>+mldsa65:<base64url>` |
+
+A public key made of several keys joined by `+` requires a valid signature
+from **every** one of them. Trusting a hybrid key therefore rejects a config
+that carries only a Schnorr signature, which is what someone who had broken
+the Schnorr key could produce. Trusting just the Schnorr half gives no
+post-quantum protection.
+
+v3 signatures cover the canonical form of the content, so re-serializing a
+config (key order, whitespace) does not invalidate them. An ML-DSA-65
+signature is 3,309 bytes (about 4.4 KB encoded) and is stored in both the
+config file and the journal entry.
+
+#### Counter-signing existing chains
+
+Existing versions keep their Schnorr-only signatures and would be rejected by
+a hybrid policy. `CounterSign` adds the new signatures to every stored version
+and journal entry without removing the old ones. Run it while the Schnorr
+signatures can still be trusted; afterwards they prove nothing.
+
+```go
+hybrid, err := viracochan.NewHybridSignerFromKeys(currentSchnorrKeyHex, newMLDSASeedHex)
+manager, err := viracochan.NewManager(storage, viracochan.WithSigner(hybrid))
+
+report, err := manager.CounterSign(ctx, viracochan.CounterSignOptions{DryRun: true})
+report, err = manager.CounterSign(ctx, viracochan.CounterSignOptions{})
+```
+
+Every chain is validated first, and each existing signature must verify
+against the signer's own Schnorr key or one of `ExistingKeys`; unsigned
+configs are refused unless `AllowUnsigned` is set. If anything is refused,
+nothing is written. From the command line:
+
+```bash
+export VIRACOCHAN_MLDSA_SEED=$(openssl rand -hex 32)   # keep this secret and safe
+export VIRACOCHAN_SCHNORR_KEY=<hex-key>                # the key already in use
+
+go run ./cmd/countersign -dir /var/lib/myapp/configs -dry-run
+go run ./cmd/countersign -dir /var/lib/myapp/configs
+```
+
+Legacy v0.1.x signatures must be migrated first (below), with a Schnorr-only
+signer.
+
+### Checksum algorithm
+
+Checksums are SHA-256 by default, which is not threatened by quantum
+computers. If you need SHA-384 or SHA-512 (for example for CNSA 2.0):
+
+```go
+manager, err := viracochan.NewManager(
+    storage,
+    viracochan.WithChecksumAlgorithm(viracochan.ChecksumSHA512),
+)
+```
+
+New versions are tagged with `cs_alg`, which is itself covered by the
+checksum. An existing chain switches from its next version on; earlier
+versions keep validating as SHA-256.
 
 ### Migrating From v0.1.x
 

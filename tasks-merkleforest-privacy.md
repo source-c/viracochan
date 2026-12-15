@@ -1,16 +1,20 @@
-# MerkleForest Privacy Implementation Plan (v3 — verified)
+# MerkleForest Privacy Implementation Plan (v4)
+
+> **Revision v4 (2026-12-16).** Brought in line with the code after the
+> post-quantum signing, checksum-algorithm, storage-durability and
+> signature-policy work.
 
 **Goal:** Evolve Viracochan from a transparent versioned-config chain (SHA-256 checksums) into the full MerkleForest privacy architecture — hiding commitments, per-chain Incremental Merkle Trees, cross-chain forest root, ZK proof circuits, and selective disclosure.
 
-**Architecture:** Five layered phases. Each phase is backward-compatible — existing SHA-256 chains continue to validate; new privacy features are opt-in via `ManagerOption`s. The commitment layer (Poseidon) forms a self-referential chain parallel to the existing CS chain: each commitment links to its predecessor via `PrevCommit`, not `PrevCS`. Native Poseidon and in-circuit Poseidon use the **same two-field-element input format** to guarantee proof compatibility.
+**Architecture:** Five layered phases. Each phase is backward-compatible — existing checksum chains (SHA-256 by default, SHA-384/SHA-512 via `cs_alg`) continue to validate; new privacy features are opt-in via `ManagerOption`s. The commitment layer (Poseidon) forms a self-referential chain parallel to the existing CS chain: each commitment links to its predecessor via `PrevCommit`, not `PrevCS`. Native Poseidon and in-circuit Poseidon use the **same two-field-element input format** to guarantee proof compatibility.
 
-**Tech Stack:** Go 1.22+, `github.com/consensys/gnark-crypto` (native Poseidon/BN254), `github.com/consensys/gnark` (ZK circuits, PLONK), `lukechampine.com/blake3` (chain ordering), `github.com/btcsuite/btcd/btcec/v2` (existing Schnorr signatures).
+**Tech Stack:** Go 1.27+ (required by `crypto/mldsa`), `github.com/consensys/gnark-crypto` (native Poseidon/BN254), `github.com/consensys/gnark` (ZK circuits, PLONK), `lukechampine.com/blake3` (chain ordering), `github.com/btcsuite/btcd/btcec/v2` (existing Schnorr signatures), standard-library `crypto/mldsa` (existing ML-DSA-65 signatures).
 
 ---
 
 ## Key Design Decisions (derived from article)
 
-These resolve the issues found in plan v1. Every item traces to the article.
+These resolve the issues found in plans over time. Every item traces to the article.
 
 ### D1: Two-stage Poseidon commitment
 
@@ -75,6 +79,16 @@ This ensures the ZK circuit (which takes exactly two field element inputs) match
 const PoseidonVariant = "gnark-crypto/poseidon-bn254 (gnark-crypto v0.14.x, gnark v0.11.x)"
 ```
 
+### D8 (partial): authenticating the commitment fields
+
+`Commit`, `CommitAlg`, `PrevCommit` and `IMTRoot` are excluded from the checksum, and neither signing payload covers them: v2 signs `cs`, version, time and a content hash; v3 adds the signature and checksum algorithm names. As planned, someone who can write to the storage could therefore replace or strip these fields on a stored version without breaking its checksum or its signature, even under `WithSignatureVerification`.
+
+The signed epoch bulletin protects them only indirectly and only once an epoch has been published (a changed commitment no longer matches the IMT root bound into the forest root). Options:
+
+1. Add the commitment fields to the signed message when present (a new payload version, e.g. `viracochan:sig:v4`, leaving v2/v3 verification untouched).
+2. Include them in the checksum for configs that carry `commit_alg` (changes what `cs` means for privacy-mode versions only).
+3. Accept the gap and rely on bulletins, documenting that unpublished versions have unauthenticated commitments.
+
 ---
 
 ## File Structure
@@ -103,9 +117,10 @@ const PoseidonVariant = "gnark-crypto/poseidon-bn254 (gnark-crypto v0.14.x, gnar
 | File | Changes |
 |------|---------|
 | `meta.go` | `Meta` gains `Commit`, `CommitAlg`, `PrevCommit`, `IMTRoot` fields. `computeChecksum` and `UpdateMeta` exclude/clear them. |
-| `journal.go` | `JournalEntry` gains `Commit`, `PrevCommit` fields. `ValidateChain` loads from config store in privacy mode. |
-| `manager.go` | `Manager` gains `blindingStore`, `imts`, `imtDepth`, `forest`. New options: `WithCommitment()`, `WithIMT()`, `WithForest()`. `NewManager` accepts `ctx` for init. |
+| `journal.go` | `JournalEntry` gains `Commit`, `PrevCommit` fields; `JournalEntry.matches` also compares them. `ValidateCommitmentChain` added. |
+| `manager.go` | `Manager` gains `blindingStore`, `imts`, `imtDepth`, `forest`. New options: `WithCommitment()`, `WithIMT()`, `WithForest()`. `NewManager` accepts `ctx` for init. `ValidateChain` loads config-less entries from the config store. |
 | `storage.go` | `BlindingStore` interface + `MemoryBlindingStore`. |
+| `signing.go` | `Signer.signBulletin`. |
 | `go.mod` | Add `gnark-crypto`, `gnark`, `lukechampine.com/blake3`. |
 
 ---
@@ -349,9 +364,9 @@ go test -run "TestTwoStagePoseidon" -v
 ### Task 1.2: Domain-separated transcript with PrevCommit
 
 **Files:**
-- Modify: `meta.go:22-29` (add PrevCommit, Commit, CommitAlg, IMTRoot to Meta)
-- Modify: `meta.go:38-57` (exclude new fields from computeChecksum)
-- Modify: `meta.go:95-109` (UpdateMeta clears new fields)
+- Modify: `meta.go` `type Meta` (add PrevCommit, Commit, CommitAlg, IMTRoot)
+- Modify: `meta.go` `computeChecksum` (exclude new fields)
+- Modify: `meta.go` `UpdateMeta` (clear new fields)
 - Modify: `commitment.go`
 - Modify: `commitment_test.go`
 
@@ -360,16 +375,22 @@ go test -run "TestTwoStagePoseidon" -v
 ```go
 // meta.go
 type Meta struct {
-    Version    uint64    `json:"v"`
-    Time       time.Time `json:"t"`
-    PrevCS     string    `json:"prev_cs,omitempty"`
-    CS         string    `json:"cs"`
-    Signature  string    `json:"sig,omitempty"`
-    SigAlg     string    `json:"sig_alg,omitempty"`
-    PrevCommit string    `json:"prev_commit,omitempty"`
-    Commit     string    `json:"commit,omitempty"`
-    CommitAlg  string    `json:"commit_alg,omitempty"`
-    IMTRoot    string    `json:"imt_root,omitempty"`
+    Version uint64    `json:"v"`
+    Time    time.Time `json:"t"`
+    PrevCS  string    `json:"prev_cs,omitempty"`
+    CS      string    `json:"cs"`
+
+    // existing: checksum algorithm and signatures
+    CSAlg      string            `json:"cs_alg,omitempty"`
+    Signature  string            `json:"sig,omitempty"`
+    SigAlg     string            `json:"sig_alg,omitempty"`
+    Signatures []ConfigSignature `json:"sigs,omitempty"`
+
+    // new: commitment chain
+    PrevCommit string `json:"prev_commit,omitempty"`
+    Commit     string `json:"commit,omitempty"`
+    CommitAlg  string `json:"commit_alg,omitempty"`
+    IMTRoot    string `json:"imt_root,omitempty"`
 }
 ```
 
@@ -381,11 +402,12 @@ func computeChecksum(c *Config) (string, error) {
     tmp.Meta.CS = ""
     tmp.Meta.Signature = ""
     tmp.Meta.SigAlg = ""
+    tmp.Meta.Signatures = nil
     tmp.Meta.PrevCommit = ""
     tmp.Meta.Commit = ""
     tmp.Meta.CommitAlg = ""
     tmp.Meta.IMTRoot = ""
-    // ... rest unchanged (canonicalJSON, timestamp append, SHA-256)
+    // ... rest unchanged (canonicalJSON, timestamp append, checksumDigest by CSAlg)
 ```
 
 - [ ] **Step 3: Update UpdateMeta to clear privacy fields**
@@ -398,6 +420,7 @@ func (c *Config) UpdateMeta() error {
     c.Meta.CS = ""
     c.Meta.Signature = ""
     c.Meta.SigAlg = ""
+    c.Meta.Signatures = nil
     // Carry forward previous commitment for the commitment chain
     c.Meta.PrevCommit = c.Meta.Commit
     c.Meta.Commit = ""
@@ -500,7 +523,8 @@ func buildTranscript(cfg *Config) ([]byte, error) {
     var verBytes [8]byte
     binary.BigEndian.PutUint64(verBytes[:], cfg.Meta.Version)
 
-    body, err := canonicalJSON(cfg.Content)
+    // canonicalJSON on a bare RawMessage encodes it as a byte array
+    body, err := canonicalContent(cfg.Content)
     if err != nil {
         return nil, err
     }
@@ -527,6 +551,8 @@ go test ./... -v
 ```
 
 All existing tests must pass — new Meta fields are `omitempty`, unused by legacy paths.
+
+Numbers follow the checksum rules: `100`, `100.0` and `1e2` are the same content; integers above 2^53 keep all digits.
 
 ---
 
@@ -736,18 +762,27 @@ For `Update`: `newCfg.Meta = current.Meta` copies `current.Meta.Commit` into the
 ```go
 // manager.go
 type Manager struct {
-    storage       Storage
-    journal       *Journal
-    configStore   *ConfigStorage
-    signer        *Signer
+    storage     Storage
+    journal     *Journal
+    configStore *ConfigStorage
+    signer      *Signer
+    mu          sync.RWMutex
+    cacheMu     sync.Mutex // existing: guards cache
+    cache       map[string]*Config
+
+    verifySignatures bool     // existing
+    trustedKeys      []string // existing
+    csAlg            string   // existing
+
+    // new
     blindingStore BlindingStore
     imts          map[string]*IMT
     imtDepth      int
-    forest        *Forest
-    mu            sync.RWMutex
-    cache         map[string]*Config
+    forest        *ForestCache
 }
 ```
+
+`imts` is guarded by `m.mu`.
 
 - [ ] **Step 2: Write failing test — commitment chain integrity**
 
@@ -793,23 +828,37 @@ func TestManager_CommitmentChain_PrevCommitLinks(t *testing.T) {
 
 - [ ] **Step 3: Implement commitment block in Create/Update/Rollback**
 
-In each mutating method, between `UpdateMeta()` and signing:
+In each mutating method, between `UpdateMeta()` and `m.signForWrite(cfg)`:
 
 ```go
+    var blind []byte
     if m.blindingStore != nil {
-        commit, blind, err := computeCommitment(cfg)
+        commit, b, err := computeCommitment(cfg)
         if err != nil {
             return nil, fmt.Errorf("commitment: %w", err)
         }
         cfg.Meta.Commit = commit
         cfg.Meta.CommitAlg = CommitAlgPoseidonV1
+        blind = b
+    }
+```
+
+The PrevCommit is already set by `UpdateMeta()` (which copies old Commit to PrevCommit before clearing Commit).
+
+`signForWrite` can refuse the write, so the blinding is saved after it:
+
+```go
+    if err := m.signForWrite(cfg); err != nil {
+        return nil, err
+    }
+    if blind != nil {
         if err := m.blindingStore.SaveBlinding(ctx, id, cfg.Meta.Version, blind); err != nil {
             return nil, fmt.Errorf("save blinding: %w", err)
         }
     }
 ```
 
-The PrevCommit is already set by `UpdateMeta()` (which copies old Commit to PrevCommit before clearing Commit).
+**TBD:** `Import` in privacy mode — the imported version has a `Commit` but no blinding here, and its leaf is missing from the IMT.
 
 - [ ] **Step 4: Update NewManager to accept ctx**
 
@@ -826,6 +875,15 @@ func NewManager(ctx context.Context, storage Storage, opts ...ManagerOption) (*M
             return nil, err
         }
     }
+
+    // existing: default trusted key for WithSignatureVerification()
+    if m.verifySignatures && len(m.trustedKeys) == 0 {
+        if m.signer == nil {
+            return nil, errors.New("signature verification requires trusted public keys or a signer")
+        }
+        m.trustedKeys = []string{m.signer.PublicKey()}
+    }
+
     if err := m.rebuildIMTs(ctx); err != nil {
         return nil, fmt.Errorf("rebuild IMTs: %w", err)
     }
@@ -833,7 +891,7 @@ func NewManager(ctx context.Context, storage Storage, opts ...ManagerOption) (*M
 }
 ```
 
-Update all call sites to pass `ctx` (or `context.Background()` in tests).
+Update all call sites to pass `ctx` (or `context.Background()` in tests): `cmd/*`, `example_test.go`, every `*_test.go`, README snippets. Breaking API change.
 
 - [ ] **Step 5: Update journal entry creation for privacy mode**
 
@@ -855,6 +913,12 @@ In Create/Update/Rollback:
     }
 ```
 
+Entries without a config today:
+
+- `Reconstruct` falls back to the config store.
+- `Manager.ValidateChain` loads them only under signature verification (see Task 5.4).
+- `CounterSign` and `MigrateLegacySignatures` skip them; the config files are still re-signed.
+
 - [ ] **Step 6: Run all tests**
 
 ```bash
@@ -870,7 +934,7 @@ go test ./... -v -race
 - Create: `testdata/imt_vectors.json` (populated after Phase 2)
 - Modify: `commitment_test.go`
 
-Freeze a small set of known-good `(transcript, blinding) → (transcriptHash, commit)` tuples as JSON. These catch silent Poseidon parameterization changes across gnark-crypto upgrades and let reviewers reproduce by hand.
+Freeze a small set of known-good `(transcript, blinding) → (transcriptHash, commit)` tuples as JSON. Include one vector with an integer above 2^53 and one with a float spelling (`1e2`). These catch silent Poseidon parameterization changes across gnark-crypto upgrades and let reviewers reproduce by hand.
 
 - [ ] **Step 1: Generate and freeze vectors**
 
@@ -1378,7 +1442,7 @@ func WithIMT(depth int) ManagerOption {
 
 - [ ] **Step 2: Add IMT append to Create/Update/Rollback**
 
-After the commitment block and before signing:
+After the commitment block and before `m.signForWrite(cfg)`:
 
 ```go
     if m.imtDepth > 0 && cfg.Meta.Commit != "" {
@@ -1395,6 +1459,8 @@ After the commitment block and before signing:
         cfg.Meta.IMTRoot = root
     }
 ```
+
+If `signForWrite` or the save fails, the leaf is already in the tree. Append to a copy and swap it in after the journal write.
 
 - [ ] **Step 3: Implement rebuildIMTs**
 
@@ -1430,6 +1496,8 @@ func (m *Manager) rebuildIMTs(ctx context.Context) error {
     return nil
 }
 ```
+
+**Caveat:** this needs every version, in order. `Compact` keeps the last 10 entries per ID and the journal may be out of order. Rebuild per ID from `Resequence`d entries; use the config store when the journal does not start at v1.
 
 - [ ] **Step 4: Implement collectChainLeaves for disclosure**
 
@@ -1694,6 +1762,8 @@ go test -run TestForest -v
 
 Per the article, the bulletin stores the forest root and a digest — NOT individual chain roots.
 
+Signed with every key the signer holds and verified like a config: each `+`-joined key must have signed. No `sig`/`sig_alg` pair, only `sigs`.
+
 - [ ] **Step 1: Write failing tests**
 
 ```go
@@ -1714,7 +1784,7 @@ func TestEpochBulletin_Create(t *testing.T) {
     if bulletin.ForestRoot != forest.Root {
         t.Error("forest root mismatch")
     }
-    if bulletin.Signature == "" {
+    if len(bulletin.Signatures) == 0 {
         t.Error("missing signature")
     }
     if bulletin.ChainCount != 2 {
@@ -1723,12 +1793,43 @@ func TestEpochBulletin_Create(t *testing.T) {
 }
 
 func TestEpochBulletin_Verify(t *testing.T) {
-    signer, _ := NewSigner()
+    signers := map[string]func() (*Signer, error){
+        "schnorr": NewSigner,
+        "mldsa":   NewMLDSASigner,
+        "hybrid":  NewHybridSigner,
+    }
+    for name, newSigner := range signers {
+        t.Run(name, func(t *testing.T) {
+            signer, _ := newSigner()
+            forest := BuildForest(map[string]string{"a": "root_a"})
+            bulletin, _ := NewEpochBulletin(1, forest, signer)
+
+            if err := bulletin.Verify(signer.PublicKey()); err != nil {
+                t.Fatalf("verification failed: %v", err)
+            }
+
+            other, _ := newSigner()
+            if err := bulletin.Verify(other.PublicKey()); err == nil {
+                t.Error("verified against another signer's key")
+            }
+
+            bulletin.ForestRoot = "tampered"
+            if err := bulletin.Verify(signer.PublicKey()); err == nil {
+                t.Error("tampered bulletin verified")
+            }
+        })
+    }
+}
+
+// A hybrid key requires both signatures: stripping the ML-DSA one must fail.
+func TestEpochBulletin_HybridRequiresBoth(t *testing.T) {
+    signer, _ := NewHybridSigner()
     forest := BuildForest(map[string]string{"a": "root_a"})
     bulletin, _ := NewEpochBulletin(1, forest, signer)
 
-    if err := bulletin.Verify(signer.PublicKey()); err != nil {
-        t.Errorf("verification failed: %v", err)
+    bulletin.Signatures = bulletin.Signatures[:1] // keep only the Schnorr signature
+    if err := bulletin.Verify(signer.PublicKey()); !errors.Is(err, ErrSignatureRequired) {
+        t.Errorf("want ErrSignatureRequired, got %v", err)
     }
 }
 
@@ -1750,18 +1851,22 @@ func TestEpochBulletin_NoChainRootsExposed(t *testing.T) {
 // forest.go (add)
 
 import (
+    "crypto/mldsa"
     "crypto/sha256"
+    "encoding/base64"
     "time"
 )
 
+// FIPS 204 context string; differs from the config one ("viracochan:sig:v3").
+const bulletinSigningContext = "viracochan:bulletin:v1"
+
 type EpochBulletin struct {
-    Epoch            uint64    `json:"epoch"`
-    Time             time.Time `json:"t"`
-    ForestRoot       string    `json:"forest_root"`
-    ChainRootsDigest string    `json:"chain_roots_digest"`
-    ChainCount       int       `json:"chain_count"`
-    Signature        string    `json:"sig"`
-    SigAlg           string    `json:"sig_alg"`
+    Epoch            uint64            `json:"epoch"`
+    Time             time.Time         `json:"t"`
+    ForestRoot       string            `json:"forest_root"`
+    ChainRootsDigest string            `json:"chain_roots_digest"`
+    ChainCount       int               `json:"chain_count"`
+    Signatures       []ConfigSignature `json:"sigs"`
 }
 
 func NewEpochBulletin(epoch uint64, forest *ForestState, signer *Signer) (*EpochBulletin, error) {
@@ -1769,18 +1874,12 @@ func NewEpochBulletin(epoch uint64, forest *ForestState, signer *Signer) (*Epoch
         return nil, errors.New("cannot publish epoch for empty forest (no chains)")
     }
 
-    // Compute digest: Poseidon of all chain roots in BLAKE3 order
-    var digest string
-    if len(forest.Leaves) > 0 {
-        elems := make([]fr.Element, len(forest.Leaves))
-        for i, leaf := range forest.Leaves {
-            elems[i], _ = hexToFieldElement(leaf)
-        }
-        d := poseidon.Sum(elems...)
-        digest = fieldElementToHex(d)
-    } else {
-        digest = zeroHash
+    // Digest: Poseidon of all chain roots in BLAKE3 order
+    elems := make([]fr.Element, len(forest.Leaves))
+    for i, leaf := range forest.Leaves {
+        elems[i], _ = hexToFieldElement(leaf)
     }
+    digest := fieldElementToHex(poseidon.Sum(elems...))
 
     b := &EpochBulletin{
         Epoch:            epoch,
@@ -1789,36 +1888,103 @@ func NewEpochBulletin(epoch uint64, forest *ForestState, signer *Signer) (*Epoch
         ChainRootsDigest: digest,
         ChainCount:       len(forest.Leaves),
     }
-
-    payload := bulletinSigningPayload(b)
-    hash := sha256.Sum256(payload)
-    sig, err := signer.signHash(hash[:])
-    if err != nil {
+    if err := signer.signBulletin(b); err != nil {
         return nil, err
     }
-    b.Signature = sig
-    b.SigAlg = SignatureAlgorithmV2
     return b, nil
 }
 
-func (b *EpochBulletin) Verify(publicKey string) error {
-    payload := bulletinSigningPayload(b)
-    hash := sha256.Sum256(payload)
-    return verifyHash(hash[:], b.Signature, publicKey)
-}
-
-// bulletinSigningPayload builds the domain-separated message that gets SHA-256
-// hashed before Schnorr signing. The existing signer.signHash expects a 32-byte
-// hash (it signs the hash directly, no internal re-hashing), so the caller
-// computes sha256.Sum256(payload) before calling signHash. This matches the
-// existing config signing pattern in makeSigningHashV2.
-func bulletinSigningPayload(b *EpochBulletin) []byte {
-    return []byte(fmt.Sprintf("viracochan:bulletin:v1:%d:%s:%s:%s:%d",
+// bulletinSigningPayload is the signed message; alg is part of it, as in
+// makeSigningPayloadV3.
+func bulletinSigningPayload(b *EpochBulletin, alg string) []byte {
+    return []byte(fmt.Sprintf("viracochan:bulletin:v1:%s:%d:%s:%s:%s:%d",
+        alg,
         b.Epoch,
         b.Time.UTC().Format(time.RFC3339Nano),
         b.ForestRoot,
         b.ChainRootsDigest,
         b.ChainCount))
+}
+
+// Verify takes a public key as returned by Signer.PublicKey. Every "+"-joined
+// key must have signed.
+func (b *EpochBulletin) Verify(publicKey string) error {
+    keys, err := parsePublicKey(publicKey)
+    if err != nil {
+        return err
+    }
+    for _, key := range keys {
+        if err := b.verifyKey(key); err != nil {
+            return err
+        }
+    }
+    return nil
+}
+
+func (b *EpochBulletin) verifyKey(key verificationKey) error {
+    alg := SignatureAlgorithmSchnorrV3
+    if key.mldsa != nil {
+        alg = SignatureAlgorithmMLDSA65
+    }
+    payload := bulletinSigningPayload(b, alg)
+
+    for _, entry := range b.Signatures {
+        if entry.Alg != alg {
+            continue
+        }
+        sig, err := base64.RawURLEncoding.DecodeString(entry.Sig)
+        if err != nil {
+            continue
+        }
+        if key.mldsa != nil {
+            if mldsa.Verify(key.mldsa, payload, sig, &mldsa.Options{Context: bulletinSigningContext}) == nil {
+                return nil
+            }
+            continue
+        }
+        hash := sha256.Sum256(payload)
+        if verifySchnorrHash(hash[:], sig, key.schnorr) == nil {
+            return nil
+        }
+    }
+    return fmt.Errorf("%w: bulletin has no valid %s signature for this key", ErrSignatureRequired, alg)
+}
+```
+
+```go
+// signing.go (add)
+
+// signBulletin signs b with every key the signer holds.
+func (s *Signer) signBulletin(b *EpochBulletin) error {
+    var sigs []ConfigSignature
+
+    if s.privateKey != "" {
+        hash := sha256.Sum256(bulletinSigningPayload(b, SignatureAlgorithmSchnorrV3))
+        sig, err := s.signHash(hash[:])
+        if err != nil {
+            return err
+        }
+        pub, err := hex.DecodeString(s.publicKey)
+        if err != nil {
+            return err
+        }
+        sigs = append(sigs, newConfigSignature(SignatureAlgorithmSchnorrV3, pub, sig))
+    }
+
+    if s.mldsaKey != nil {
+        sig, err := s.mldsaKey.Sign(nil, bulletinSigningPayload(b, SignatureAlgorithmMLDSA65),
+            &mldsa.Options{Context: bulletinSigningContext})
+        if err != nil {
+            return err
+        }
+        sigs = append(sigs, newConfigSignature(SignatureAlgorithmMLDSA65, s.mldsaKey.PublicKey().Bytes(), sig))
+    }
+
+    if len(sigs) == 0 {
+        return errors.New("signer holds no key")
+    }
+    b.Signatures = sigs
+    return nil
 }
 ```
 
@@ -1868,6 +2034,8 @@ func (m *Manager) PublishEpoch(ctx context.Context) (*EpochBulletin, error) {
     if m.signer == nil {
         return nil, errors.New("signer required for epoch bulletins")
     }
+    // TODO: under WithSignatureVerification, check the bulletin against
+    // m.trustedKeys before writing (as signForWrite does).
 
     chainRoots := make(map[string]string)
     for id, imt := range m.imts {
@@ -1926,6 +2094,8 @@ func TestManager_PublishEpoch(t *testing.T) {
     }
 }
 ```
+
+Repeat this test with `NewHybridSigner()`.
 
 - [ ] **Step 4: Run all tests**
 
@@ -2247,11 +2417,15 @@ type ContentDisclosure struct {
 ```
 
 `VerifyContentDisclosure` checks:
-1. Bulletin signature valid (operator pubkey)
+1. Bulletin signature valid (operator pubkey; a hybrid key needs both signatures)
 2. Chain IMT root included in forest root (forest inclusion proof against `bulletin.ForestRoot`)
 3. Commitment included in chain IMT (membership proof against `IMTRoot`)
 4. Commitment matches config + blinding (`verifyCommitment`)
-5. Config self-validates (SHA-256 checksum)
+5. Config self-validates (checksum, per `cs_alg`)
+
+The config's own signature is not checked here (see D8).
+
+**Fix needed:** check 3 must use `CanonicalLeaf(proof.Index, Commit, PrevCommit)`, not the raw `Commit` — that is what the IMT stores.
 
 ```go
 func VerifyContentDisclosure(d *ContentDisclosure, operatorPubKey string) error {
@@ -2332,25 +2506,31 @@ func (j *Journal) ValidateCommitmentChain(entries []*JournalEntry) error {
 ### Task 5.4: Privacy-aware ValidateChain
 
 **Files:**
-- Modify: `journal.go`
 - Modify: `manager.go`
 
-When `entry.Config == nil` (privacy mode), `ValidateChain` loads the config from the config store to perform integrity checks:
+**Status:** done under `WithSignatureVerification` — `Manager.ValidateChain` loads the stored version, matches it against the entry and checks the signature.
+
+**Remaining:** do the same without verification. Drop the early `if !m.verifySignatures { return nil }` and always run the loop:
 
 ```go
-// In ValidateChain, when entry.Config is nil:
-if entry.Config == nil && storage != nil {
-    cs := NewConfigStorage(storage, "configs")
-    cfg, err := cs.Load(ctx, entry.ID, entry.Version)
-    if err == nil {
-        if err := cfg.Validate(); err != nil {
-            return fmt.Errorf("entry %d config invalid: %w", i, err)
+    for _, entry := range ordered {
+        cfg := entry.Config
+        if cfg == nil {
+            cfg, err = m.configStore.Load(ctx, id, entry.Version) // validates the checksum
+            if err != nil {
+                return fmt.Errorf("journal entry v%d has no config and none could be loaded: %w", entry.Version, err)
+            }
+            if err := entry.matches(cfg); err != nil {
+                return fmt.Errorf("journal entry v%d: %w", entry.Version, err)
+            }
+        }
+        if err := m.checkSignature(cfg); err != nil { // no-op when verification is off
+            return err
         }
     }
-}
 ```
 
-The Manager's `ValidateChain` passes its storage reference through.
+A failed load is an error. `Journal.ValidateChain` stays as is.
 
 ---
 
@@ -2372,6 +2552,17 @@ type JournalEntry struct {
     PrevCommit string    `json:"prev_commit,omitempty"`
 }
 ```
+
+Extend `JournalEntry.matches`:
+
+```go
+    case e.Commit != "" && e.Commit != cfg.Meta.Commit:
+        return errors.New("commit does not match its config")
+    case e.PrevCommit != "" && e.PrevCommit != cfg.Meta.PrevCommit:
+        return errors.New("prev_commit does not match its config")
+```
+
+Empty fields are skipped, so old journals stay valid.
 
 **Compact interaction:** When `Compact` truncates to the last N entries, the surviving entries still have valid `PrevCS → CS` links among themselves, but the oldest surviving entry's `PrevCS` points to a now-deleted entry. The same applies to `PrevCommit`. This was always the case for `PrevCS` — compaction already breaks the link to pre-compaction entries. Document this: compaction preserves *recent* chain integrity, not *full* chain integrity. Full chain integrity requires the config store.
 
@@ -2423,7 +2614,7 @@ Phase 5 (Disclosure) ← Phases 1-4
   Task 5.1  Content disclosure with forest inclusion proof
   Task 5.2  ZK disclosure (circuits wired in) ← 4.1, 4.2
   Task 5.3  Commitment chain validation
-  Task 5.4  Privacy-aware ValidateChain
+  Task 5.4  Privacy-aware ValidateChain (partly done; make unconditional)
   Task 5.5  JournalEntry with PrevCommit + Compact notes
   Task 5.6  End-to-end integration ← 5.1-5.5
 ```
@@ -2432,8 +2623,8 @@ Phase 5 (Disclosure) ← Phases 1-4
 
 | Phase | Done When |
 |-------|-----------|
-| 1 | Two-stage `poseidonCommit` matches circuit format (tested). PrevCommit chain links verified across Create/Update/Rollback. UpdateMeta clears all privacy fields. `bytesToFieldElements` uses length prefix. Test vectors frozen. All existing tests pass. Optional: fuzz targets for `poseidonCommit` and `bytesToFieldElements`. |
-| 2 | Fixed-depth IMT (Semaphore algorithm): Append/Root consistent (tested). `CanonicalLeaf` binds position + commitment + prevCommit. `BuildMembershipProof` from canonical leaf list verifies against IMT root for all leaf counts. IMT survives Manager restart via journal rebuild. |
-| 3 | `BuildForest` uses BLAKE3(chainID) ordering. Forest inclusion proofs verify. Bulletin stores only ForestRoot + digest. `PublishEpoch` produces verifiable bulletins. |
+| 1 | D8 decided. Two-stage `poseidonCommit` matches circuit format (tested). PrevCommit chain links verified across Create/Update/Rollback. UpdateMeta clears all privacy fields. `bytesToFieldElements` uses length prefix. Test vectors frozen. All existing tests pass. Optional: fuzz targets for `poseidonCommit` and `bytesToFieldElements`. |
+| 2 | Fixed-depth IMT (Semaphore algorithm): Append/Root consistent (tested). `CanonicalLeaf` binds position + commitment + prevCommit. `BuildMembershipProof` from canonical leaf list verifies against IMT root for all leaf counts. IMT survives Manager restart, also after `Compact`. |
+| 3 | `BuildForest` uses BLAKE3(chainID) ordering. Forest inclusion proofs verify. Bulletin stores only ForestRoot + digest. `PublishEpoch` produces verifiable bulletins for Schnorr, ML-DSA and hybrid signers. |
 | 4 | Commitment circuit uses `(TranscriptHash, Blinding)` — two elements matching native. Native commitment accepted by circuit (cross-test). Inclusion and transition circuits compile, prove, verify. |
-| 5 | Content disclosure: bulletin → forest inclusion → IMT inclusion → commitment → integrity. ZK disclosure: same chain but with PLONK proofs instead of revealed content. Commitment chain validation walks PrevCommit→Commit. Privacy-mode ValidateChain loads from config store. Full integration test passes. |
+| 5 | Content disclosure: bulletin → forest inclusion → IMT inclusion → commitment → integrity. ZK disclosure: same chain but with PLONK proofs instead of revealed content. Commitment chain validation walks PrevCommit→Commit. ValidateChain loads config-less entries from the config store. Full integration test passes. |

@@ -506,6 +506,12 @@ func (cs *ConfigStorage) Load(ctx context.Context, id string, version uint64) (*
 		return nil, err
 	}
 
+	// A valid (even validly signed) config must not stand in for another
+	// version: the file name alone is not trusted.
+	if cfg.Meta.Version != version {
+		return nil, fmt.Errorf("invalid config: stored as version %d but is version %d", version, cfg.Meta.Version)
+	}
+
 	// Only validate if checksum is present
 	if cfg.Meta.CS != "" {
 		if err := cfg.Validate(); err != nil {

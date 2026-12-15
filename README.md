@@ -206,8 +206,14 @@ Unsigned configs then fail with `ErrSignatureRequired` on `Get`, `GetLatest`,
 `GetHistory`, `Reconstruct`, `ValidateChain`, `Import`, `Export`, `Update` and
 `Rollback`. `VerifyChainSignatures` likewise fails on any unsigned config.
 
-If a config's `SigAlg` contains an unrecognised value, verification returns
-`ErrUnsupportedSignatureAlgorithm`.
+A verifying manager also refuses to write what it could not read back:
+`Create`, `Update` and `Rollback` fail without a signer, or with a signer
+whose key is not trusted.
+
+The signature does not cover the ID a config is stored under. With write
+access to the storage one still cannot forge or alter a config, but can copy a
+signed config to another ID or delete the newest versions. Protect the storage
+accordingly.
 
 ### Post-quantum signatures
 

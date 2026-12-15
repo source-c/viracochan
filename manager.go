@@ -116,6 +116,22 @@ func (m *Manager) checkSignature(cfg *Config) error {
 	return fmt.Errorf("config version %d is not signed by a trusted key: %w", cfg.Meta.Version, lastErr)
 }
 
+// signForWrite signs a version about to be written and makes sure the manager
+// itself would accept it back. Under WithSignatureVerification a manager with
+// no signer, or with a signer whose key is not trusted, must not add a version
+// to the chain: every later read of it would fail, leaving the chain unusable.
+func (m *Manager) signForWrite(cfg *Config) error {
+	if m.signer != nil {
+		if err := m.signer.Sign(cfg); err != nil {
+			return err
+		}
+	}
+	if err := m.checkSignature(cfg); err != nil {
+		return fmt.Errorf("refusing to write a version this manager would reject: %w", err)
+	}
+	return nil
+}
+
 func (m *Manager) cacheGet(id string) (*Config, bool) {
 	m.cacheMu.Lock()
 	defer m.cacheMu.Unlock()
@@ -172,10 +188,8 @@ func (m *Manager) Create(ctx context.Context, id string, content interface{}) (*
 		return nil, err
 	}
 
-	if m.signer != nil {
-		if err := m.signer.Sign(cfg); err != nil {
-			return nil, err
-		}
+	if err := m.signForWrite(cfg); err != nil {
+		return nil, err
 	}
 
 	if err := m.configStore.Save(ctx, id, cfg); err != nil {
@@ -227,10 +241,8 @@ func (m *Manager) Update(ctx context.Context, id string, content interface{}) (*
 		return nil, err
 	}
 
-	if m.signer != nil {
-		if err := m.signer.Sign(newCfg); err != nil {
-			return nil, err
-		}
+	if err := m.signForWrite(newCfg); err != nil {
+		return nil, err
 	}
 
 	if err := m.configStore.Save(ctx, id, newCfg); err != nil {
@@ -319,7 +331,9 @@ func (m *Manager) GetHistory(ctx context.Context, id string) ([]*Config, error) 
 	for _, v := range versions {
 		cfg, err := m.configStore.Load(ctx, id, v)
 		if err != nil {
-			continue
+			// A version that is listed but cannot be loaded is corrupt or
+			// tampered with. Leaving it out would hide that from the caller.
+			return nil, fmt.Errorf("load version %d: %w", v, err)
 		}
 		if err := m.checkSignature(cfg); err != nil {
 			return nil, err
@@ -353,11 +367,24 @@ func (m *Manager) ValidateChain(ctx context.Context, id string) error {
 		return err
 	}
 
+	if !m.verifySignatures {
+		return nil
+	}
+
 	for _, entry := range ordered {
-		if entry.Config == nil {
-			continue
+		cfg := entry.Config
+		if cfg == nil {
+			// The entry alone proves nothing: its fields are not signed. Check
+			// the stored version it stands for instead.
+			cfg, err = m.configStore.Load(ctx, id, entry.Version)
+			if err != nil {
+				return fmt.Errorf("journal entry v%d has no config and none could be loaded: %w", entry.Version, err)
+			}
+			if err := entry.matches(cfg); err != nil {
+				return fmt.Errorf("journal entry v%d: %w", entry.Version, err)
+			}
 		}
-		if err := m.checkSignature(entry.Config); err != nil {
+		if err := m.checkSignature(cfg); err != nil {
 			return err
 		}
 	}
@@ -562,10 +589,8 @@ func (m *Manager) Rollback(ctx context.Context, id string, version uint64) (*Con
 		return nil, err
 	}
 
-	if m.signer != nil {
-		if err := m.signer.Sign(newCfg); err != nil {
-			return nil, err
-		}
+	if err := m.signForWrite(newCfg); err != nil {
+		return nil, err
 	}
 
 	if err := m.configStore.Save(ctx, id, newCfg); err != nil {

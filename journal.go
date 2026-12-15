@@ -24,6 +24,23 @@ type JournalEntry struct {
 	Config    *Config   `json:"config,omitempty"`
 }
 
+// matches checks that the entry's own fields agree with cfg. Those fields
+// decide the order of the chain but are covered by neither the checksum nor a
+// signature, so on their own they could be rewritten to reorder valid configs.
+func (e *JournalEntry) matches(cfg *Config) error {
+	switch {
+	case e.CS != cfg.Meta.CS:
+		return errors.New("checksum does not match its config")
+	case e.Version != cfg.Meta.Version:
+		return fmt.Errorf("version %d does not match its config (version %d)", e.Version, cfg.Meta.Version)
+	case e.PrevCS != cfg.Meta.PrevCS:
+		return errors.New("prev_cs does not match its config")
+	case !e.Time.Equal(cfg.Meta.Time):
+		return errors.New("time does not match its config")
+	}
+	return nil
+}
+
 // Journal manages change log for configurations
 type Journal struct {
 	storage Storage
@@ -256,6 +273,9 @@ func (j *Journal) ValidateChain(entries []*JournalEntry) error {
 
 			if entry.CS != entry.Config.Meta.CS {
 				return fmt.Errorf("entry %d checksum mismatch", i)
+			}
+			if err := entry.matches(entry.Config); err != nil {
+				return fmt.Errorf("entry %d: %w", i, err)
 			}
 		}
 

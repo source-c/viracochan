@@ -3,12 +3,13 @@
 Evolve Viracochan from a transparent versioned-config chain into the full
 [MerkleForest](https://canny.substack.com/p/merkleforest-privacy) privacy
 architecture. Detailed implementation plan with code:
-[`tasks-merkleforest-privacy.md`](tasks-merkleforest-privacy.md) (v3.1, verified).
+[`tasks-merkleforest-privacy.md`](tasks-merkleforest-privacy.md) (v4).
 
 ## Current state
 
-SHA-256 checksum chain, Schnorr signatures, canonical JSON, append-only
-journal, state reconstruction. All tests pass (`go test -race ./...`).
+Checksum chain (SHA-256/384/512), Schnorr and ML-DSA-65 signatures, canonical
+JSON, append-only journal, state reconstruction. Go 1.27. All tests pass
+(`go test -race ./...`).
 
 ## Target state
 
@@ -20,6 +21,7 @@ disclosure — all opt-in alongside the existing checksum chain.
 
 ### Phase 1 — Poseidon Commitments & Blinding Factors
 
+- [ ] 1.0 Decide D8 (commitment fields are outside the checksum and the signatures)
 - [ ] 1.1 Add `gnark-crypto` + `blake3` deps; two-stage `poseidonCommit` (circuit-aligned)
 - [ ] 1.2 `Meta` gains `PrevCommit`, `Commit`, `CommitAlg`, `IMTRoot`; `UpdateMeta` clears them; 
           `buildTranscript` uses `PrevCommit` (self-referential chain)
@@ -39,7 +41,7 @@ disclosure — all opt-in alongside the existing checksum chain.
 ### Phase 3 — Forest Aggregation & Epochs
 
 - [ ] 3.1 `BuildForest`: balanced Merkle tree of chain roots, BLAKE3(chainID) ordering, forest inclusion proofs
-- [ ] 3.2 `EpochBulletin`: stores only `ForestRoot` + digest (no individual chain roots); signed by operator
+- [ ] 3.2 `EpochBulletin`: stores only `ForestRoot` + digest (no individual chain roots); signed by operator (Schnorr, ML-DSA-65 or hybrid)
 - [ ] 3.3 Manager `PublishEpoch`: builds forest, creates bulletin, caches `ForestState`
 
 ### Phase 4 — ZK Circuits (parallelizable with 2 & 3; cross-tests need 2.2)
@@ -53,7 +55,7 @@ disclosure — all opt-in alongside the existing checksum chain.
 - [ ] 5.1 `ContentDisclosure`: config + blinding + membership proof + forest inclusion proof + bulletin
 - [ ] 5.2 `ZKDisclosure`: PLONK proofs instead of revealed content
 - [ ] 5.3 `ValidateCommitmentChain`: walks `PrevCommit → Commit` links
-- [ ] 5.4 Privacy-aware `ValidateChain`: loads from config store when journal entries lack configs
+- [ ] 5.4 Privacy-aware `ValidateChain`: loads from config store when journal entries lack configs (done under signature verification)
 - [ ] 5.5 `JournalEntry` gains `PrevCommit`; compact interaction documented
 - [ ] 5.6 End-to-end integration test (both disclosure modes, backward compat)
 
@@ -73,6 +75,7 @@ disclosure — all opt-in alongside the existing checksum chain.
 | D4 | Bulletin stores ForestRoot + digest only                  | Article: "digest of all chain roots"                                                                   |
 | D5 | Fixed-depth IMT with Semaphore algorithm                  | Article's pseudocode is a sketch; real impl needs zero-padded balanced tree for Root/Proof consistency |
 | D6 | Forest as balanced Merkle tree                            | Article uses sequential fold; balanced tree enables O(log n) inclusion proofs                          |
+| D8 | Partial: authenticate `Commit`/`PrevCommit`/`IMTRoot` (new signing payload, checksum, or bulletins only) | Excluded from checksum and from v2/v3 signatures; a storage writer could swap them |
 | D7 | `CanonicalLeaf(index, commit, prevCommit)`                | Position binding prevents reordering; domain tag prevents leaf/node confusion                          |
 
 ## Dependencies
